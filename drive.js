@@ -91,6 +91,15 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
  async function loadInbox(){if(!ids[INBOX])return null;return {name:NAMES[INBOX],id:ids[INBOX],text:await drive.download(ids[INBOX])};}
  return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,loadInbox,ensureInbox,ids};
 }
+// 從 Google Drive 選來的檔案：依內容（必要時參考檔名）判斷是帳本還是設定檔。只讀、不改。
+function classifyImportFile(name,text){const n=String(name||'').toLowerCase(),t=String(text||'').replace(/^\uFEFF/,'');
+ const lines=t.split('\n').map(l=>l.trim()).filter(Boolean);
+ if(lines.length){let ok=0;for(const l of lines.slice(0,50)){try{const e=JSON.parse(l);if(e&&typeof e==='object'&&!Array.isArray(e)&&'id' in e&&'action' in e)ok++;}catch{}}if(ok&&ok===Math.min(50,lines.length))return 'journal';}
+ if(!t.trim())return n.endsWith('.jsonl')?'journal':null;
+ let j;try{j=JSON.parse(t);}catch{return null;}if(!j||typeof j!=='object'||Array.isArray(j))return null;
+ if(j.properties&&j.properties.action)return 'schema';
+ if('commission_rate' in j||'tax_rates' in j||'initial_capital' in j||/settings/.test(n))return 'settings';
+ if(/vocab/.test(n))return 'vocab';if(/template/.test(n))return 'template';return null;}
 // 記憶體裡的「假 Google Drive」：介面與 createDriveClient 相同，給示範匯入（?demo=import）與測試用，不連網。
 function createMemoryDrive(){const files=new Map();let n=0,rev=0;
  const meta=f=>({id:f.id,name:f.name,version:String(f.version),headRevisionId:f.revs.at(-1).id,modifiedTime:f.modifiedTime,size:String(toBytes(f.text).length),appProperties:{...f.appProperties},parents:[...f.parents]});
@@ -103,6 +112,8 @@ function createMemoryDrive(){const files=new Map();let n=0,rev=0;
   createFolder:async(name,role,parent)=>mk(name,{[TAG]:'1',[ROLE]:role},parent?[parent]:[],''),
   create:async(name,role,parent,text)=>mk(name,{[TAG]:'1',[ROLE]:role},[parent],text),
   update:async(id,text)=>{const f=get(id);f.text=text;f.version++;f.revs.push({id:'r'+(++rev),text});f.modifiedTime=new Date().toISOString();return meta(f);},
-  copy:async(id,name,parent)=>mk(name,{[TAG]:'1',[ROLE]:'backup'},[parent],get(id).text)};}
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createMemoryDrive,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
+  copy:async(id,name,parent)=>mk(name,{[TAG]:'1',[ROLE]:'backup'},[parent],get(id).text),
+  // 示範：使用者自己（或 Jason 用連接器）放進 Drive 的檔案，沒有本 App 的標記
+  addUserFile:(name,text,parent)=>{const m=mk(name,{},parent?[parent]:[],text);return m;}};}
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
 })(typeof globalThis!=='undefined'?globalThis:window);

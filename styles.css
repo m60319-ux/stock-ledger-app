@@ -87,3 +87,7 @@ table.verify code{word-break:break-all;font-size:.75rem}
 table.verify td,table.verify th{vertical-align:top;padding:4px}
 label.button input[hidden]{display:none}
 table.verify th,table.verify td:nth-child(-n+3){white-space:nowrap}
+#drive-pick h2{margin-top:0;font-size:1.05rem}
+.fake-picker{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:1000}
+.fake-picker .fp-box{background:#fff;border-radius:12px;padding:16px 20px;width:min(560px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.fake-picker h3{margin:0 0 4px;font-size:1rem}.fake-picker .fp-row{display:flex;gap:8px;align-items:center;padding:8px 4px;border-bottom:1px solid #eee}

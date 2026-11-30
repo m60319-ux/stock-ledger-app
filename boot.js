@@ -7,7 +7,9 @@ const app=()=>document.querySelector('#app');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const LS=g.localStorage;
 const demoParam=new URLSearchParams(location.search).get('demo');
-const demo=demoParam!=null&&demoParam!=='import',demoImport=demoParam==='import';
+const demo=demoParam!=null&&demoParam!=='import'&&demoParam!=='picker',demoPicker=demoParam==='picker',demoImport=demoParam==='import'||demoPicker;
+// Google Picker 官方不支援手機瀏覽器
+const isMobile=()=>/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)||(navigator.maxTouchPoints>1&&/Macintosh/.test(navigator.userAgent));
 const SCOPE='https://www.googleapis.com/auth/drive.file';
 const CLIENT_RE=/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
 // 這台裝置手動貼的 ID（localStorage）優先於網站內建的 ID，方便臨時改用其他用戶端
@@ -58,8 +60,18 @@ async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,
  const store=S().createDriveStore({drive,ids,defaults:await defaults(),storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
  start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/')}),store);
  if(duplicates.length)setTimeout(()=>alert('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。'),50);}
-function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive</h1>${demoImport?'<div class="demo-banner">示範匯入：檔案只上傳到這個分頁裡的「假 Drive」，不會連到 Google。可用來確認行數與 SHA-256 比對。</div>':''}<p>Drive 上還沒有拾股帳本。請選擇電腦或手機裡的檔案，App 會在你的 Drive 建立「拾股」資料夾並上傳，上傳後自動下載比對行數、位元組數與 SHA-256。原始檔案不會被修改或刪除。</p>
- <form id="import-form" class="card"><label>journal.jsonl（必要）<input type="file" name="journal" required></label>
+// 載入 Google Picker（apis.google.com/js/api.js）
+function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
+// 示範模式的「假選檔視窗」：列出假 Drive 裡「拾股交接」資料夾的檔案（假資料），選完走與真的 Picker 相同的讀取流程
+function fakePicker(drive){return new Promise(res=>{const files=[...drive.files.values()].filter(f=>!f.appProperties.stockLedgerApp&&!f.folder);
+ document.body.insertAdjacentHTML('beforeend',`<div class="fake-picker" role="dialog" aria-label="選擇檔案"><div class="fp-box"><h3>選擇要匯入的拾股檔案 <small>（示範：假的 Google Drive）</small></h3><p class="muted">我的雲端硬碟 › 拾股交接</p>${files.map(f=>`<label class="fp-row"><input type="checkbox" value="${esc(f.id)}"> 📄 ${esc(f.name)} <span class="muted">${(new TextEncoder().encode(f.text).length/1024).toFixed(1)} KB</span></label>`).join('')}<div class="actions"><button type="button" class="fp-cancel">取消</button><button type="button" class="primary fp-ok">選取</button></div></div></div>`);
+ const el=document.querySelector('.fake-picker'),done=v=>{el.remove();res(v);};el.querySelector('.fp-cancel').onclick=()=>done([]);
+ el.querySelector('.fp-ok').onclick=()=>done([...el.querySelectorAll('input:checked')].map(i=>{const f=drive.files.get(i.value);return {id:f.id,name:f.name};}));});}
+function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive</h1>${demoImport?`<div class="demo-banner">${demoPicker?'示範：從假的 Google Drive 選檔匯入（假資料，不會連到 Google）。':'示範匯入：檔案只上傳到這個分頁裡的「假 Drive」，不會連到 Google。可用來確認行數與 SHA-256 比對。'}</div>`:''}<p>Drive 上還沒有拾股帳本。請選擇帳本檔案，App 會在你的 Drive 建立「拾股」資料夾並上傳一份，上傳後自動下載比對行數、位元組數與 SHA-256。原始檔案不會被修改或刪除。</p>
+ <section class="card" id="drive-pick"><h2>從 Google Drive 選檔案匯入</h2><p class="muted">選 Drive 上已放好的 journal（.jsonl）與 settings.json（可一次選兩個，例如「拾股交接」資料夾）。拾股只會讀取你選的檔案，不會修改或刪除它們。</p>
+ <button type="button" id="pick-drive" class="primary">從 Google Drive 選檔案</button><div id="pick-note" class="muted" role="status"></div></section>
+ <p class="muted">或從這台裝置選檔案：</p>
+ <form id="import-form" class="card"><label>journal.jsonl（必要）<input type="file" name="journal"></label>
  <label>settings.json（建議，費率與本金）<input type="file" name="settings" accept=".json"></label>
  <details><summary>其他選用檔案（沒選就用內建預設）</summary><label>schema.json<input type="file" name="schema" accept=".json"></label><label>template.json<input type="file" name="template" accept=".json"></label><label>vocab.json<input type="file" name="vocab" accept=".json"></label></details>
  <label>不計入拾股的標的（選填，每行一筆：代號 名稱）<textarea name="excluded" rows="3" placeholder="例：1234 某某股票"></textarea></label>
@@ -68,14 +80,35 @@ function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive<
  const form=document.querySelector('#import-form'),status=form.querySelector('.form-status');
  // 讀原始位元組：嚴格 UTF-8 解碼（保留 BOM），SHA-256 算原始位元組，和電腦上 sha256sum 的結果相同
  let picked=null;const preview=document.querySelector('#import-preview');
- form.elements.journal.onchange=async()=>{picked=null;const f=form.elements.journal.files[0];if(!f)return;try{const buf=new Uint8Array(await f.arrayBuffer()),{text,bytes}=S().decodeExact(buf),sha=await S().sha256(buf);picked={name:f.name,text,bytes,sha,lines:S().lineCount(text)};
+ form.elements.journal.onchange=async()=>{picked=null;const f=form.elements.journal.files[0];if(!f)return;try{const buf=new Uint8Array(await f.arrayBuffer()),{text,bytes}=S().decodeExact(buf),sha=await S().sha256(buf);picked={name:f.name,text,bytes,sha,lines:S().lineCount(text),source:'這台裝置'};
    preview.innerHTML=`<b>${esc(f.name)}</b>：${picked.lines} 行、${bytes.toLocaleString()} 位元組<br>SHA-256 <code><b>${sha.slice(0,12)}</b>${sha.slice(12)}</code>`;}catch(e){preview.textContent=e.message;}};
- const run=async(journalText,files,excluded)=>{const btn=form.querySelector('button.primary');btn.disabled=true;try{const r=await S().importToDrive(drive,{journalText,files,appSettings:{excluded,updated_at:new Date().toISOString()}},{onProgress:m=>{status.textContent=m;}});
-   screen('import-done',`<h1>${r.verified?'匯入完成，比對一致':'匯入完成，但比對不一致！'}</h1><table class="verify"><tr><th></th><th>行數</th><th>位元組</th><th>SHA-256</th></tr><tr><td>本機檔案</td><td>${r.local.lines}</td><td>${r.local.bytes}</td><td><code><b>${r.local.sha256.slice(0,12)}</b>${r.local.sha256.slice(12)}</code></td></tr><tr><td>Drive 下載</td><td>${r.remote.lines}</td><td>${r.remote.bytes}</td><td><code><b>${r.remote.sha256.slice(0,12)}</b>${r.remote.sha256.slice(12)}</code></td></tr></table><p class="muted">請截圖這個畫面。行數與 SHA-256 前 12 碼要和交給你的數字相同。</p><p>${r.verified?'之後 Google Drive 上的這份就是正式帳本。原本的檔案請保留當備份。':'請不要繼續記帳，先截圖這個畫面回報。'}</p><button id="go" class="primary">${r.verified?'開始使用':'仍然開啟（唯讀檢查）'}</button>`);
+ const run=async(journalText,files,excluded,source='這台裝置')=>{const btn=form.querySelector('button.primary');btn.disabled=true;try{const r=await S().importToDrive(drive,{journalText,files,appSettings:{excluded,updated_at:new Date().toISOString()}},{onProgress:m=>{status.textContent=m;}});
+   screen('import-done',`<h1>${r.verified?'匯入完成，比對一致':'匯入完成，但比對不一致！'}</h1><table class="verify"><tr><th></th><th>行數</th><th>位元組</th><th>SHA-256</th></tr><tr><td>來源檔案（${esc(source)}）</td><td>${r.local.lines}</td><td>${r.local.bytes}</td><td><code><b>${r.local.sha256.slice(0,12)}</b>${r.local.sha256.slice(12)}</code></td></tr><tr><td>Drive 下載</td><td>${r.remote.lines}</td><td>${r.remote.bytes}</td><td><code><b>${r.remote.sha256.slice(0,12)}</b>${r.remote.sha256.slice(12)}</code></td></tr></table><p class="muted">請截圖這個畫面。行數與 SHA-256 前 12 碼要和交給你的數字相同。</p><p>${r.verified?'之後 Google Drive 上的這份就是正式帳本。原本的檔案請保留當備份。':'請不要繼續記帳，先截圖這個畫面回報。'}</p><button id="go" class="primary">${r.verified?'開始使用':'仍然開啟（唯讀檢查）'}</button>`);
    document.querySelector('#go').onclick=()=>openDrive();}catch(e){status.textContent=e.message;btn.disabled=false;}};
  form.onsubmit=async e=>{e.preventDefault();const f=new FormData(form),files={};for(const k of ['settings','schema','template','vocab']){const x=form.elements[k].files[0];if(x){const t=await x.text();try{JSON.parse(t);}catch{status.textContent=k+'.json 不是有效的 JSON';return;}files[k]=t;}}
   const excluded=String(f.get('excluded')||'').split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{const [symbol,...rest]=l.split(/\s+/);return {symbol:symbol.toUpperCase(),name:rest.join(' ')||null,reason:'匯入時設定'};});
-  if(!picked){status.textContent='請先選擇 journal.jsonl（等上方出現行數與 SHA-256）';return;}run(picked.text,files,excluded);};
+  for(const [k,v] of Object.entries(driveFiles))if(files[k]==null)files[k]=v;
+  if(!picked){status.textContent='請先選擇 journal（從 Google Drive 或這台裝置，等上方出現行數與 SHA-256）';return;}run(picked.text,files,excluded,picked.source);};
+ // ---------- 從 Google Drive 選檔（Google Picker，drive.file：被選的檔案才授權給本 App；只讀） ----------
+ const driveFiles={},note=document.querySelector('#pick-note');
+ const showPicked=()=>{const parts=[];if(picked)parts.push(`<b>${esc(picked.name)}</b>（${esc(picked.source)}）：${picked.lines} 行、${picked.bytes.toLocaleString()} 位元組<br>SHA-256 <code><b>${picked.sha.slice(0,12)}</b>${picked.sha.slice(12)}</code>`);
+  for(const [k,v] of Object.entries(driveFiles))parts.push(`${esc(k)}.json：${esc(driveNames[k])}（Google Drive）SHA-256 <code>${esc(driveShas[k].slice(0,12))}…</code>`);preview.innerHTML=parts.join('<br>');};
+ const driveNames={},driveShas={};
+ async function usePicked(docs){const msgs=[];for(const d of docs){const bytes=await drive.downloadBytes(d.id),{text}=S().decodeExact(bytes),sha=await S().sha256(bytes),kind=S().classifyImportFile(d.name,text);
+   if(kind==='journal'){picked={name:d.name,text,bytes:bytes.length,sha,lines:S().lineCount(text),source:'Google Drive'};form.elements.journal.value='';}
+   else if(kind){try{JSON.parse(text);}catch{msgs.push(d.name+' 不是有效的 JSON');continue;}driveFiles[kind]=text;driveNames[kind]=d.name;driveShas[kind]=sha;}
+   else msgs.push(d.name+'：看不出是帳本或設定檔，已略過');}
+  showPicked();note.textContent=msgs.join('；')||(picked?'已讀取。請核對下方行數與 SHA-256，填好「不計入」後按「上傳到 Google Drive」。':'還沒選到帳本（journal）。');}
+ async function openPicker(){if(demoPicker)return fakePicker(drive);
+  if(!CFG.googleApiKey)throw new Error('「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。請先用下方「從這台裝置選檔案」，或等 Jason 通知設定完成。');
+  await loadPickerApi();const tok=await getToken(),P=g.google.picker;
+  return new Promise((res,rej)=>{const view=new P.DocsView(P.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(false).setMode(P.DocsViewMode.LIST);
+   const picker=new P.PickerBuilder().setOAuthToken(tok).setDeveloperKey(CFG.googleApiKey).setAppId(String(CFG.googleAppId||(clientId().split('-')[0]))).setOrigin(location.origin).setLocale('zh-TW').setTitle('選擇要匯入的拾股檔案').addView(view).addView(new P.DocsView(P.ViewId.RECENTLY_PICKED)).enableFeature(P.Feature.MULTISELECT_ENABLED)
+    .setCallback(d=>{if(d[P.Response.ACTION]===P.Action.PICKED)res((d[P.Response.DOCUMENTS]||[]).map(x=>({id:x[P.Document.ID],name:x[P.Document.NAME],mimeType:x[P.Document.MIME_TYPE]})));else if(d[P.Response.ACTION]===P.Action.CANCEL)res([]);}).build();picker.setVisible(true);});}
+ const pickBtn=document.querySelector('#pick-drive');
+ if(isMobile())note.innerHTML='這台看起來是手機或平板：Google 官方不支援在手機瀏覽器使用 Drive 選檔視窗，可能打不開。<b>建議用電腦瀏覽器開這個網站</b>完成這一次匯入；或改用下方「從這台裝置選檔案」。';
+ if(!CFG.googleApiKey&&!demoPicker)note.textContent='「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。目前請用下方「從這台裝置選檔案」。';
+ pickBtn.onclick=async()=>{pickBtn.disabled=true;try{const docs=await openPicker();if(docs.length){note.textContent='讀取中…';await usePicked(docs);}}catch(e){note.textContent=e.message;}finally{pickBtn.disabled=false;}};
  document.querySelector('#blank').onclick=()=>run('',{},[]);}
 // ---------- 「更多」頁：靜態版專用（Drive 狀態、不計入清單、匯出、登出） ----------
 async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;const {backend,store}=sess,inboxId=store.ids?.[S().INBOX]||(store.loadInbox&&store.kind==='demo'?'示範':null),snap=await backend.snapshot(),list=[...snap.ex.values()],status=await backend.api('/api/prices/status');
@@ -106,7 +139,8 @@ const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value
 g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});}};
 // 未處理的 Drive 登入過期：回到登入畫面
 g.addEventListener('unhandledrejection',e=>{if(e.reason?.code==='AUTH')signInScreen('登入已過期，請重新登入');});
-function boot(){if(demoImport){drive=S().createMemoryDrive();return importScreen();}if(demo)return startDemo().catch(e=>screen('setup',`<div class="warning">${esc(e.message)}</div>`));if(!clientId())return setupScreen();signInScreen();}
+async function seedDemoPicker(){const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=drive.addUserFile('拾股交接','',null);drive.files.get(folder.id).folder=true;drive.addUserFile('journal-示範.jsonl',j,folder.id);drive.addUserFile('settings-示範.json',st,folder.id);}
+function boot(){if(demoImport){drive=S().createMemoryDrive();if(demoPicker)return seedDemoPicker().then(()=>importScreen());return importScreen();}if(demo)return startDemo().catch(e=>screen('setup',`<div class="warning">${esc(e.message)}</div>`));if(!clientId())return setupScreen();signInScreen();}
 // boot.js 與 app.js 都是 defer：等 DOMContentLoaded（所有 defer 腳本執行完）再啟動，確保 ledgerReload 已定義。
 if(document.readyState==='complete')boot();else document.addEventListener('DOMContentLoaded',boot);
 })(window);
