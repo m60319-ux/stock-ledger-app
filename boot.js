@@ -6,6 +6,8 @@ const S=()=>g.LedgerStatic,CFG=g.STOCK_LEDGER_CONFIG||{};
 const app=()=>document.querySelector('#app');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const LS=g.localStorage;
+// 「立即更新」剛抓好的快照固定網址（15 分鐘內有效，只是網址，不含資料）
+const pinStore={get(){try{return JSON.parse(LS.getItem('ledger.pricePin')||'null');}catch{return null;}},set(v){try{LS.setItem('ledger.pricePin',JSON.stringify(v));}catch{}}};
 const demoParam=new URLSearchParams(location.search).get('demo');
 const demo=demoParam!=null&&demoParam!=='import'&&demoParam!=='picker',demoPicker=demoParam==='picker',demoImport=demoParam==='import'||demoPicker;
 // Google Picker 官方不支援手機瀏覽器
@@ -65,7 +67,7 @@ async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,
  const {ids,duplicates}=await S().discover(drive);
  if(!ids.journal)return importScreen();
  const store=S().createDriveStore({drive,ids,defaults:await defaults(),storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
- start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null})}),store);
+ start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null,pinStore})}),store);
  if(duplicates.length)setTimeout(()=>alert('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。'),50);}
 // 載入 Google Picker（apis.google.com/js/api.js）
 function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
@@ -141,7 +143,7 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  <form id="ex-form" class="card"><div id="ex-rows">${(list.length?list:[{}]).map(x=>exRow(x)).join('')}</div><div class="actions"><button type="button" id="ex-add">＋ 新增一列</button><button class="primary">儲存清單</button></div><p role="status" class="form-status"></p></form>
  <h2>股價更新頻率</h2><form id="freq-form" class="card freq"><p class="muted">網站開著的時候，只在交易日台北時間 09:00–13:30 依這裡的頻率重新讀取股價；週末、休市日不更新。這個設定存在你的 Drive（app-settings.json），只影響你自己的網站；伺服器端的抓價排程固定每 30 分鐘一次，所有人共用。</p>
  ${Object.entries(S().REFRESH_MODES).map(([k,t])=>`<label><input type="radio" name="freq" value="${k}" ${k===refreshMode(snap)?'checked':''}> ${esc(t)}</label>`).join('')}
- <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」不受時段限制，但只能讀到最新已發布的那一份。</p><p role="status" class="form-status" id="freq-status"></p></form>
+ <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」${relayOn()?'會請伺服器馬上抓一次（盤中＝最新報價，收盤後＝今天收盤價；每 2 分鐘最多一次，約 1–3 分鐘完成）':'目前只能讀到最新已發布的那一份（直接抓價的代理尚未設定）'}。</p><p role="status" class="form-status" id="freq-status"></p></form>
  <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>${status.intraday?`<p>盤中快照：${esc(status.intraday.date)} ${esc(status.intraday.time||'')}${status.intraday.final?'（收盤）':''}，共 ${status.intraday.count} 檔。</p>`:'<p class="muted">盤中快照：尚無資料。</p>'}
  <h2 id="owen">Owen 收件匣</h2>
  <div class="card"><p class="muted">Owen 用他自己的 Google Drive 工具建立一個純文字收件匣（例如「拾股交接／owen-inbox.jsonl」），每次整檔重寫：保留舊的每一行、新紀錄加在最後。你在這裡選一次那個檔案，之後網站每次開啟都會讀它，依 id 合併進帳本（同 id 相同略過、內容不同列為衝突不合併、import_key 重複略過、壞行列出行號）。網站只讀這個檔案，不會修改或刪除。</p>
@@ -215,18 +217,90 @@ let lastClick=0,refreshing=null;const done=new Set();
 function dataLabel(st){const a=st?.active;if(!a)return '尚無股價資料';
  if(a.kind==='intraday')return a.final?`資料：今日收盤快照 ${ymd(a.date)} ${esc(a.time||'13:30')}（延遲報價；官方收盤價約 14:40 後補上）`:`資料：盤中快照 ${ymd(a.date)} ${esc(a.time||'')}（延遲報價，伺服器每 30 分鐘一份）`;
  return `資料：收盤價 ${ymd(a.date)}（證交所／櫃買中心）`;}
-async function refreshPrices(){const sess=g.LedgerSession;if(!sess)return null;if(refreshing)return refreshing;
- refreshing=(async()=>{const {backend}=sess;backend.prices.refresh();const st=await backend.prices.status();backend.invalidate();await g.ledgerReload();return st;})();
+async function refreshPrices(opt){const sess=g.LedgerSession;if(!sess)return null;if(refreshing)return refreshing;
+ refreshing=(async()=>{const {backend}=sess;backend.prices.refresh(opt||{});const st=await backend.prices.status();backend.invalidate();await g.ledgerReload();return st;})();
  try{return await refreshing;}finally{refreshing=null;}}
 async function priceBar(root){const sess=g.LedgerSession;if(!sess?.backend?.prices)return;const sec=root.querySelector('section');if(!sec||sec.querySelector('.pricebar'))return;
  const st=await sess.backend.prices.status();
  const bar=document.createElement('div');bar.className='pricebar';
- bar.innerHTML=`<button type="button" id="price-now">立即更新</button><div class="pb-text"><b>最後更新：${fmtTaipei(st.fetchedAt)}</b><small class="muted">${dataLabel(st)}</small></div>`;
+ bar.innerHTML=`<button type="button" id="price-now">立即更新</button><div class="pb-text"><b>最後更新：${fmtTaipei(st.fetchedAt)}</b><small class="muted">${dataLabel(st)}</small><small class="pb-msg" role="status"></small></div>`;
  const h=sec.querySelector('h1');(h?h.after(bar):sec.prepend(bar));
  const btn=bar.querySelector('button');
- const tick=()=>{const left=Math.ceil((lastClick+COOLDOWN-Date.now())/1000);if(left>0){btn.disabled=true;btn.textContent=`${left} 秒後可再按`;setTimeout(tick,1000);}else{btn.disabled=false;btn.textContent='立即更新';}};
- tick();
- btn.onclick=async()=>{if(Date.now()<lastClick+COOLDOWN)return;lastClick=Date.now();btn.disabled=true;btn.textContent='更新中…';try{await refreshPrices();}catch(e){btn.textContent='更新失敗';}};}
+ const tick=()=>{if(!btn.isConnected)return;if(job){btn.disabled=true;return;}const left=Math.ceil((lastClick+cooldown()-Date.now())/1000);if(left>0){btn.disabled=true;btn.textContent=`${left} 秒後可再按`;setTimeout(tick,1000);}else{btn.disabled=false;btn.textContent='立即更新';}};
+ paintJob();tick();
+ btn.onclick=async()=>{if(job||Date.now()<lastClick+cooldown())return;lastClick=Date.now();btn.disabled=true;
+  if(relayOn()){await directRefresh();return;}
+  btn.textContent='更新中…';try{await refreshPrices();}catch(e){btn.textContent='更新失敗';}};}
+// ---------- 「立即更新」直接抓價（經代理觸發 GitHub Action）----------
+// 代理網址（CFG.priceRelayUrl）不是密鑰；GitHub 權杖只在代理（Cloudflare）那邊。沒設定代理 → 維持「讀最新已發布的快照」。
+// 代理要求 Kay 的 Google ID token（Google Identity Services 一鍵登入／登入按鈕取得，只放記憶體與這個分頁的 sessionStorage，1 小時內有效）。
+const RELAY_COOLDOWN=120e3;
+const fakeRelayOn=()=>demo&&new URLSearchParams(location.search).get('relay')==='fake';
+const relayUrl=()=>fakeRelayOn()?'fake:':String(CFG.priceRelayUrl||'').trim().replace(/\/+$/,'');
+const relayOn=()=>!!relayUrl()&&(fakeRelayOn()||!demo);
+const cooldown=()=>relayOn()?RELAY_COOLDOWN:COOLDOWN;
+let job=null;// {t0, stage, msg, kind}
+const mmss=ms=>{const s=Math.max(0,Math.floor(ms/1000));return `${Math.floor(s/60)}:${two(s%60)}`;};
+function paintJob(){for(const bar of document.querySelectorAll('.pricebar')){const b=bar.querySelector('#price-now'),m=bar.querySelector('.pb-msg');
+  if(job){if(b){b.disabled=true;b.textContent=`抓價中… ${mmss(Date.now()-job.t0)}`;}if(m){m.className='pb-msg';m.textContent=job.stage||'';}}
+  else{if(b){const left=Math.ceil((lastClick+cooldown()-Date.now())/1000);b.disabled=left>0;b.textContent=left>0?`${left} 秒後可再按`:'立即更新';}
+   if(m&&lastMsg){m.className='pb-msg'+(lastMsg.bad?' bad':'');m.textContent=lastMsg.text;}}}}
+let lastMsg=null;
+const setMsg=(text,bad=false)=>{lastMsg={text,bad};paintJob();};
+// --- Google ID token（給代理驗證身分；不是 Drive 權杖）---
+const SS=g.sessionStorage;let idTok=null;
+const jwtExp=t=>{try{return JSON.parse(atob(t.split('.')[1].replace(/-/g,'+').replace(/_/g,'/'))).exp*1000;}catch{return 0;}};
+function cachedIdToken(){if(!idTok){try{idTok=SS.getItem('ledger.idt');}catch{}}return idTok&&jwtExp(idTok)-Date.now()>120e3?idTok:null;}
+function dropIdToken(){idTok=null;try{SS.removeItem('ledger.idt');}catch{}}
+async function getIdToken(){const c=cachedIdToken();if(c)return c;await loadGis();
+ return new Promise((res,rej)=>{let settled=false;const sheet=document.createElement('div');sheet.className='idt-sheet';
+  sheet.innerHTML=`<div class="idt-card" role="dialog" aria-label="確認 Google 帳號"><b>確認 Google 帳號</b><p class="muted">「立即更新」會請伺服器馬上抓一次股價，需要確認是你本人（只確認身分，不會多要 Drive 權限）。</p><div id="idt-btn"></div><button type="button" id="idt-cancel">取消</button></div>`;
+  const finish=(err,t)=>{if(settled)return;settled=true;sheet.remove();try{g.google.accounts.id.cancel();}catch{}err?rej(err):res(t);};
+  g.google.accounts.id.initialize({client_id:clientId(),auto_select:true,use_fedcm_for_prompt:true,cancel_on_tap_outside:false,itp_support:true,
+   callback:r=>{if(!r?.credential)return finish(new Error('Google 沒有回傳身分憑證'));idTok=r.credential;try{SS.setItem('ledger.idt',idTok);}catch{}finish(null,idTok);}});
+  document.body.append(sheet);
+  try{g.google.accounts.id.renderButton(sheet.querySelector('#idt-btn'),{type:'standard',theme:'filled_blue',size:'large',text:'continue_with',locale:'zh-TW'});}catch{}
+  sheet.querySelector('#idt-cancel').onclick=()=>finish(Object.assign(new Error('已取消'),{cancel:true}));
+  try{g.google.accounts.id.prompt();}catch{}});}
+// --- 代理呼叫（demo 的 relay=fake：假代理，畫面測試用）---
+let fakeRuns=[];
+async function fakeRelay(path,method){await new Promise(r=>setTimeout(r,300));
+ if(path==='/dispatch'){const last=fakeRuns.at(-1);if(last&&Date.now()-last.t0<RELAY_COOLDOWN)return {status:429,body:{error:'rate',why:'間隔',retry_after:Math.ceil((last.t0+RELAY_COOLDOWN-Date.now())/1000)}};
+  const r={id:String(1000+fakeRuns.length),t0:Date.now()};fakeRuns.push(r);return {status:202,body:{ok:true,workflow:'intraday',run_id:r.id}};}
+ const r=fakeRuns.find(x=>path.endsWith('='+x.id));if(!r)return {status:404,body:{error:'run'}};const el=Date.now()-r.t0;
+ return {status:200,body:{run_id:r.id,workflow:'intraday',status:el<3000?'queued':el<8000?'in_progress':'completed',conclusion:el<8000?null:'success',intraday_sha:null}};}
+async function relayCall(path,method='GET',retry=true){if(fakeRelayOn())return fakeRelay(path,method);
+ const t=await getIdToken();let r;
+ try{r=await fetch(relayUrl()+path,{method,headers:{Authorization:'Bearer '+t},cache:'no-store'});}catch{return {status:0,body:{error:'network'}};}
+ let body={};try{body=await r.json();}catch{}
+ if(r.status===401&&retry){dropIdToken();return relayCall(path,method,false);}
+ return {status:r.status,body};}
+const sleepMs=ms=>new Promise(r=>setTimeout(r,ms));
+async function directRefresh(){job={t0:Date.now(),stage:'送出抓價請求…'};lastMsg=null;const timer=setInterval(paintJob,1000);paintJob();
+ const end=(text,bad)=>{job=null;clearInterval(timer);lastClick=Date.now();setMsg(text,bad);const cd=setInterval(()=>{if(job||Date.now()>lastClick+cooldown()+1500)clearInterval(cd);if(!job)paintJob();},1000);};
+ const fallback=async why=>{try{await refreshPrices();}catch{}end(why+'；已改讀最新已發布的快照。',true);};
+ try{
+  let d;try{d=await relayCall('/dispatch','POST');}catch(e){job=null;clearInterval(timer);if(e.cancel){lastClick=0;setMsg('已取消，沒有抓價。');document.querySelectorAll('.pricebar #price-now').forEach(b=>{b.disabled=false;b.textContent='立即更新';});return;}return fallback('無法確認 Google 帳號（'+e.message+'）');}
+  if(d.status===429){const s=d.body.retry_after||60;try{await refreshPrices();}catch{}return end(d.body.why==='每日上限'?'今天的直接抓價次數已用完（明天再試）；已讀最新快照。':`剛抓過，${s>=60?Math.ceil(s/60)+' 分鐘':s+' 秒'}後才能再直接抓價；已讀最新快照。`,true);}
+  if(d.status===403)return fallback(d.body.error==='origin'?'代理拒絕這個網址':'這個 Google 帳號沒有直接抓價的權限');
+  if(d.status===503&&d.body.error==='not-configured')return fallback('代理還沒設定 GitHub 權杖');
+  if(d.status===0)return fallback('連不上抓價代理');
+  if(d.status!==200&&d.status!==202)return fallback('抓價代理回應錯誤（'+d.status+'）');
+  const kind=d.body.workflow;const id=d.body.run_id;
+  job.stage=d.body.joined?'已有一次抓價在進行，等它完成…':'已送出，等 GitHub 開始執行…';paintJob();
+  if(!id){await sleepMs(90e3);await refreshPrices({bustClose:kind==='close'});return end('已請伺服器抓價（查不到執行狀態），已重新讀取。');}
+  let st=null;const limit=Date.now()+9*60e3;
+  while(Date.now()<limit){await sleepMs(4000);const r=await relayCall('/status?run='+encodeURIComponent(id));
+   if(r.status!==200){if(r.status===429||r.status>=500||r.status===0)continue;return fallback('查詢抓價狀態失敗（'+r.status+'）');}
+   st=r.body;job.stage=st.status==='queued'||st.status==='waiting'||st.status==='pending'?'排隊中（等 GitHub 分配機器）…':st.status==='in_progress'?(kind==='close'?'抓收盤價並重新部署網站中…':'抓全市場報價中（約 1 分鐘）…'):'讀取新資料…';paintJob();
+   if(st.status==='completed')break;}
+  if(!st||st.status!=='completed')return fallback('等了 9 分鐘還沒抓完');
+  if(st.conclusion!=='success')return fallback('伺服器抓價失敗（'+(st.conclusion||'未知')+'）');
+  job.stage='讀取新資料…';paintJob();
+  const s2=await refreshPrices({intradaySha:st.intraday_sha||null,bustClose:kind==='close'});
+  const a=s2?.active,lbl=!a?'尚無資料':a.kind==='intraday'?`${a.final?'今日收盤':'盤中'} ${ymd(a.date)} ${a.time||''}`.trim():`收盤價 ${ymd(a.date)}`;
+  end(`已抓到最新價：${lbl}（共 ${mmss(Date.now()-job.t0)}）`);
+ }catch(e){return fallback('直接抓價失敗（'+e.message+'）');}}
 async function closedList(){const p=g.LedgerSession?.backend?.prices;if(!p)return [];const cal=await p.calendar().catch(()=>null);return S().closedDates(cal);}
 function startPriceTimer(){if(g.__priceTimer)return;g.__priceTimer=setInterval(async()=>{try{const sess=g.LedgerSession;if(!sess||document.hidden)return;const snap=await sess.backend.snapshot(),mode=refreshMode(snap);if(mode==='off')return;
  const due=S().dueSlot(mode,new Date(),await closedList(),done);if(!due)return;done.add(due.key);await refreshPrices();}catch{}},30e3);}

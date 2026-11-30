@@ -8,11 +8,20 @@ const fail=(m,s=400)=>Object.assign(new Error(m),{status:s});
 // ---------- 收盤價（GitHub Action 產生的公開 JSON：只有全市場收盤價，沒有任何持股資料） ----------
 // 盤中快照（intraday 分支的 quotes.json，由「盤中快照」Action 每 30 分鐘寫入）與收盤價（latest.json），取較新的一份。
 // 盤中快照只在「日期比最新收盤日新」時採用；官方收盤價出來後（同一天）改用收盤價。
-function createPriceSource(base,fetchImpl=g.fetch?.bind(g),{intraday=null}={}){
- let latestP=null,snapP=null,calP=null,fetchedAt=null;const months=new Map();
+// pinStore（選用）：{get(),set(v)}，記住「立即更新」剛抓好的那一份快照的固定網址（commit），網頁重新整理後 15 分鐘內仍優先比較它，
+// 因為 raw.githubusercontent.com 的 intraday/ 網址有約 5 分鐘 CDN 快取、而且忽略 ?t= 參數。
+function createPriceSource(base,fetchImpl=g.fetch?.bind(g),{intraday=null,pinStore=null}={}){
+ let latestP=null,snapP=null,calP=null,fetchedAt=null,bust='';const months=new Map();
+ const PIN_TTL=15*60e3;
+ const pinnedBase=()=>{const v=pinStore?.get?.();return v&&v.base&&Date.now()-v.at<PIN_TTL?v.base:null;};
+ const snapKey=v=>v?`${v.date} ${v.final?'99:99':v.time||''} ${v.at||''}`:'';
+ const okSnap=v=>v&&/^\d{4}-\d\d-\d\d$/.test(v.date||'')&&v.c?v:null;
  const get=async url=>{try{const r=await fetchImpl(url,{cache:'no-cache'});if(!r.ok)return null;return await r.json();}catch{return null;}};
- const latest=()=>latestP||(latestP=get(base+'latest.json').then(v=>{fetchedAt=new Date();return v;}));
- const snapshot=()=>!intraday?Promise.resolve(null):snapP||(snapP=get(intraday+'quotes.json?t='+Date.now()).then(v=>v&&/^\d{4}-\d\d-\d\d$/.test(v.date||'')&&v.c?v:null));
+ const latest=()=>latestP||(latestP=get(base+'latest.json'+bust).then(v=>{fetchedAt=new Date();return v;}));
+ // 快照：intraday/ 分支網址＋（若有）剛抓好的固定 commit 網址，取比較新的一份
+ const snapshot=()=>!intraday?Promise.resolve(null):snapP||(snapP=(async()=>{const pb=pinnedBase();
+  const [a,b]=await Promise.all([get(intraday+'quotes.json?t='+Date.now()).then(okSnap),pb?get(pb+'quotes.json').then(okSnap):null]);
+  return a&&b?(snapKey(b)>snapKey(a)?b:a):a||b;})());
  const calendar=()=>!intraday?Promise.resolve(null):calP||(calP=get(intraday+'calendar.json'));
  let namesP=null;const names=()=>!intraday?Promise.resolve(null):namesP||(namesP=get(intraday+'names.json'));
  let indexP=null;const index=()=>indexP||(indexP=get(base+'history/index.json'));
@@ -27,7 +36,10 @@ function createPriceSource(base,fetchImpl=g.fetch?.bind(g),{intraday=null}={}){
   if(useSnap(l,s)){const v=s.c[symbol];if(v&&v[0]!=null){const lv=l?.c?.[symbol];return {close:v[0],date:s.date,time:s.time||null,prevClose:v[1]??lv?.[0]??null,prevDate:l?.date||null,source:s.final?'收盤快照':'盤中快照 '+(s.time||''),market:v[2]==='O'?'TPEX':'TWSE',intraday:true,final:!!s.final};}}
   const v=l?.c?.[symbol];if(!v||v[0]==null)return null;return {close:v[0],date:l.date,prevClose:v[1]??null,prevDate:v[1]!=null?l.prevDate:null,source:v[2]==='O'?'TPEX':'TWSE'};}
  // 立即更新：丟掉快取重新讀（盤中快照＋收盤價）；不會讓伺服器端多抓一次。
- function refresh(){latestP=null;snapP=null;indexP=null;months.clear();}
+ // opt.intradaySha：「立即更新」經代理抓好後的 intraday 分支 commit → 直接讀那個 commit 的檔案（不受 CDN 快取影響）
+ // opt.bustClose：收盤價剛重新部署 → latest.json 加 ?t= 避開瀏覽器快取
+ function refresh(opt={}){latestP=null;snapP=null;indexP=null;months.clear();bust=opt.bustClose?'?t='+Date.now():'';
+  if(opt.intradaySha&&/^[0-9a-f]{40}$/.test(opt.intradaySha)&&intraday&&/\/intraday\/$/.test(intraday))pinStore?.set?.({base:intraday.replace(/\/intraday\/$/,'/'+opt.intradaySha+'/'),at:Date.now()});}
  async function status(){const [l,s]=await Promise.all([latest(),snapshot()]);const snap=useSnap(l,s);
   return {source:'GitHub Action 每日收盤價（證交所／櫃買中心公開資料）',date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l,fetchedAt:fetchedAt?fetchedAt.toISOString():null,
    active:snap?{kind:'intraday',date:s.date,time:s.time||null,final:!!s.final,at:s.at||null}:l?{kind:'close',date:l.date}:null,
