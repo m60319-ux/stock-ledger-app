@@ -78,5 +78,12 @@ main h1{font-size:22px}
 .demo-banner{background:#fff4d6;color:#7a5a00;border-bottom:1px solid #f0dc9c;text-align:center;font-size:13px;padding:6px 10px}
 .ex-row{grid-template-columns:1fr 1.4fr 1.4fr auto!important;align-items:end;gap:8px!important;margin-bottom:8px}
 @media(max-width:639px){.ex-row{grid-template-columns:1fr 1fr!important}}
-body:not(.static) .demo-banner{display:none}
+body:not(.static):not(.gate) .demo-banner{display:none}
 body.gate nav.tabbar,body.gate .acct-select,body.gate .hdr-link{display:none}
+.inbox-banner{margin:8px 12px 0;padding:8px 12px;border-radius:10px;background:#eef6ff;color:#1f3b57;font-size:.9rem}
+.inbox-banner.warn{background:#fff4e5;color:#7a4300}
+.inbox-banner .link{background:none;border:0;color:inherit;text-decoration:underline;padding:0 4px;cursor:pointer}
+table.verify code{word-break:break-all;font-size:.75rem}
+table.verify td,table.verify th{vertical-align:top;padding:4px}
+label.button input[hidden]{display:none}
+table.verify th,table.verify td:nth-child(-n+3){white-space:nowrap}

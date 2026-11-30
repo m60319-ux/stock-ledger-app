@@ -6,19 +6,24 @@ const API='https://www.googleapis.com/drive/v3',UP='https://www.googleapis.com/u
 const TAG='stockLedgerApp',ROLE='stockLedger';
 const fail=(m,s=400,code)=>Object.assign(new Error(m),{status:s,code});
 const META='id,name,version,headRevisionId,modifiedTime,size,appProperties,parents';
-async function sha256(text){const b=await g.crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
+// 字串以 UTF-8 計算；ArrayBuffer／Uint8Array 直接算原始位元組
+const toBytes=d=>typeof d==='string'?new TextEncoder().encode(d):d instanceof Uint8Array?d:new Uint8Array(d);
+async function sha256(data){const b=await g.crypto.subtle.digest('SHA-256',toBytes(data));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
 const lineCount=text=>text.split('\n').filter(l=>l.trim()).length;
+// 嚴格 UTF-8 解碼並保留 BOM：解出的字串再編碼回去會和原檔逐位元組相同；不是 UTF-8 就拒絕（避免上傳後內容被換掉）
+function decodeExact(buf){const bytes=toBytes(buf);let text;try{text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}catch{throw fail('檔案不是 UTF-8 文字檔，無法匯入',422);}return {text,bytes:bytes.length};}
 const taipeiDate=(d=new Date())=>new Date(+d+28800000).toISOString().slice(0,10);
 function createDriveClient({getToken,fetchImpl=g.fetch?.bind(g),onAuthError}){
  async function req(url,opt={},as='json'){const token=await getToken();const r=await fetchImpl(url,{...opt,headers:{...(opt.headers||{}),Authorization:'Bearer '+token}});
   if(r.status===401){onAuthError?.();throw fail('Google 登入已過期，請重新登入',401,'AUTH');}
   if(!r.ok){let m='';try{m=(await r.json()).error?.message||'';}catch{}throw fail('Google Drive 錯誤 '+r.status+(m?'：'+m:''),r.status>=500?503:r.status);}
-  return as==='text'?r.text():as==='none'?null:r.json();}
+  return as==='bytes'?r.arrayBuffer().then(b=>new Uint8Array(b)):as==='text'?r.text():as==='none'?null:r.json();}
  const q=s=>encodeURIComponent(s);
  return {
   list:query=>req(`${API}/files?q=${q(query)}&spaces=drive&pageSize=100&fields=${q('files('+META+')')}`).then(x=>x.files||[]),
   meta:id=>req(`${API}/files/${id}?fields=${q(META)}`),
   download:id=>req(`${API}/files/${id}?alt=media`,{cache:'no-store'},'text'),
+  downloadBytes:id=>req(`${API}/files/${id}?alt=media`,{cache:'no-store'},'bytes'),
   revisions:id=>req(`${API}/files/${id}/revisions?pageSize=1000&fields=${q('revisions(id,modifiedTime)')}`).then(x=>x.revisions||[]),
   revisionText:(id,rid)=>req(`${API}/files/${id}/revisions/${rid}?alt=media`,{},'text'),
   createFolder:(name,role,parent)=>req(`${API}/files?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',appProperties:{[TAG]:'1',[ROLE]:role},...(parent?{parents:[parent]}:{})})}),
@@ -33,7 +38,8 @@ async function discover(drive){const files=await drive.list(`appProperties has {
  for(const k of Object.keys(by))by[k].sort((a,b)=>String(b.modifiedTime).localeCompare(String(a.modifiedTime)));
  return {ids:Object.fromEntries(Object.entries(by).map(([k,v])=>[k,v[0].id])),duplicates:Object.entries(by).filter(([,v])=>v.length>1).map(([k])=>k)};}
 const ROLES=['journal','settings','schema','template','vocab','app'];
-const NAMES={journal:'journal.jsonl',settings:'settings.json',schema:'schema.json',template:'template.json',vocab:'vocab.json',app:'app-settings.json'};
+const INBOX='inbox-owen';
+const NAMES={journal:'journal.jsonl',settings:'settings.json',schema:'schema.json',template:'template.json',vocab:'vocab.json',app:'app-settings.json',[INBOX]:'inbox-owen.jsonl'};
 // 第一次使用：把本機檔案建立到 Drive「拾股」資料夾，下載回來比對行數與 SHA-256
 async function importToDrive(drive,{journalText,files={},appSettings={excluded:[]}},{onProgress=()=>{}}={}){
  if(typeof journalText!=='string')throw fail('請選擇 journal.jsonl');
@@ -43,8 +49,11 @@ async function importToDrive(drive,{journalText,files={},appSettings={excluded:[
  const j=await drive.create(NAMES.journal,'journal',folder.id,journalText);ids.journal=j.id;onProgress('已上傳 journal.jsonl');
  for(const role of ['settings','schema','template','vocab'])if(files[role]!=null){const f=await drive.create(NAMES[role],role,folder.id,typeof files[role]==='string'?files[role]:JSON.stringify(files[role],null,2),'application/json');ids[role]=f.id;onProgress('已上傳 '+NAMES[role]);}
  const a=await drive.create(NAMES.app,'app',folder.id,JSON.stringify(appSettings,null,2),'application/json');ids.app=a.id;
- const back=await drive.download(j.id),local={lines:lineCount(journalText),sha256:await sha256(journalText)},remote={lines:lineCount(back),sha256:await sha256(back)};
- return {ids,local,remote,verified:local.lines===remote.lines&&local.sha256===remote.sha256};}
+ const ib=await drive.create(NAMES[INBOX],INBOX,folder.id,'');ids[INBOX]=ib.id;onProgress('已建立 Owen 收件匣 inbox-owen.jsonl');
+ // 用原始位元組比對：本機（字串 UTF-8 編碼＝原檔位元組）vs Drive 下載的位元組
+ const localBytes=toBytes(journalText),back=await drive.downloadBytes(j.id),backText=new TextDecoder('utf-8',{ignoreBOM:true}).decode(back);
+ const local={lines:lineCount(journalText),bytes:localBytes.length,sha256:await sha256(localBytes)},remote={lines:lineCount(backText),bytes:back.length,sha256:await sha256(back)};
+ return {ids,local,remote,verified:local.lines===remote.lines&&local.bytes===remote.bytes&&local.sha256===remote.sha256};}
 function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new Date(),maxAttempts=4}){
  const parseJSON=(t,name)=>{try{return JSON.parse(t);}catch{throw fail(name+' 不是有效的 JSON',422);}};
  let appVersion=null;
@@ -77,7 +86,23 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
   if(!ids.app){const f=await drive.create(NAMES.app,'app',ids.folder,text,'application/json');ids.app=f.id;appVersion=f.version;return;}
   const m=await drive.meta(ids.app);if(appVersion!=null&&String(m.version)!==String(appVersion))throw fail('設定已在其他裝置修改，請重新整理後再改',409);
   const r=await drive.update(ids.app,text,'application/json');appVersion=r.version;}
- return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,ids};
+ // Owen 收件匣：網站只讀不寫（只有 Owen 追加）；舊帳本沒有時由網站建立空檔（drive.file 只能讀本 App 建立的檔案）
+ async function ensureInbox(){if(ids[INBOX]||!ids.folder)return ids[INBOX]||null;const f=await drive.create(NAMES[INBOX],INBOX,ids.folder,'');ids[INBOX]=f.id;return f.id;}
+ async function loadInbox(){if(!ids[INBOX])return null;return {name:NAMES[INBOX],id:ids[INBOX],text:await drive.download(ids[INBOX])};}
+ return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,loadInbox,ensureInbox,ids};
 }
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createDriveStore,importToDrive,discover,sha256,lineCount,NAMES});
+// 記憶體裡的「假 Google Drive」：介面與 createDriveClient 相同，給示範匯入（?demo=import）與測試用，不連網。
+function createMemoryDrive(){const files=new Map();let n=0,rev=0;
+ const meta=f=>({id:f.id,name:f.name,version:String(f.version),headRevisionId:f.revs.at(-1).id,modifiedTime:f.modifiedTime,size:String(toBytes(f.text).length),appProperties:{...f.appProperties},parents:[...f.parents]});
+ const mk=(name,appProperties,parents,text)=>{const id='mem'+(++n),f={id,name,appProperties,parents,text,version:1,revs:[{id:'r'+(++rev),text}],modifiedTime:new Date(Date.now()+n).toISOString()};files.set(id,f);return meta(f);};
+ const get=id=>{const f=files.get(id);if(!f)throw fail('Google Drive 錯誤 404',404);return f;};
+ return {files,
+  list:async q=>{const m=q.match(/name='([^']+)' and '([^']+)' in parents/);return [...files.values()].filter(f=>m?f.name===m[1]&&f.parents.includes(m[2]):f.appProperties[TAG]==='1').map(meta);},
+  meta:async id=>meta(get(id)),download:async id=>get(id).text,downloadBytes:async id=>toBytes(get(id).text),
+  revisions:async id=>get(id).revs.map(r=>({id:r.id})),revisionText:async(id,rid)=>get(id).revs.find(r=>r.id===rid).text,
+  createFolder:async(name,role,parent)=>mk(name,{[TAG]:'1',[ROLE]:role},parent?[parent]:[],''),
+  create:async(name,role,parent,text)=>mk(name,{[TAG]:'1',[ROLE]:role},[parent],text),
+  update:async(id,text)=>{const f=get(id);f.text=text;f.version++;f.revs.push({id:'r'+(++rev),text});f.modifiedTime=new Date().toISOString();return meta(f);},
+  copy:async(id,name,parent)=>mk(name,{[TAG]:'1',[ROLE]:'backup'},[parent],get(id).text)};}
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createMemoryDrive,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
 })(typeof globalThis!=='undefined'?globalThis:window);

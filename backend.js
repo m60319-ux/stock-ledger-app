@@ -20,6 +20,27 @@ function createPriceSource(base,fetchImpl=g.fetch?.bind(g)){
  async function quote(symbol){const l=await latest();const v=l?.c?.[symbol];if(!v||v[0]==null)return null;return {close:v[0],date:l.date,prevClose:v[1]??null,prevDate:v[1]!=null?l.prevDate:null,source:v[2]==='O'?'TPEX':'TWSE'};}
  return {latest,getCloses,quote,status:async()=>{const l=await latest();return {source:'GitHub Action 每日收盤價（證交所／櫃買中心公開資料）',date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l};}};
 }
+// ---------- 收件匣合併（Owen 等外部寫入者）----------
+// 外部寫入者只追加到自己的收件匣檔（例：inbox-owen.jsonl），網站載入時依 id 冪等合併進帳本：
+// 帳本已有同 id 且內容相同 → 略過；同 id 內容不同 → 衝突（不合併、列出來）；import_key 已存在 → 視為重複匯入略過；
+// 壞行／不符 schema → 不合併、列出行號。合併時原樣追加收件匣那一行（保留位元組與順序），從不修改或刪除收件匣。
+const canon=v=>Array.isArray(v)?'['+v.map(canon).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}':JSON.stringify(v);
+function planInboxMerge(journalText,inboxText,{schema,validateEntry}={}){
+ const out={lines:'',merged:[],already:0,duplicateImport:[],conflicts:[],invalid:[],total:0};
+ if(!inboxText)return out;
+ const byId=new Map(),keys=new Set();
+ for(const raw of String(journalText||'').split('\n')){if(!raw.trim())continue;let e;try{e=JSON.parse(raw);}catch{continue;}if(e&&e.id!=null)byId.set(String(e.id),canon(e));if(e&&e.import_key!=null&&!e.corrects)keys.add(e.import_key);}
+ const parts=String(inboxText).split('\n');
+ parts.forEach((raw0,i)=>{const raw=raw0.replace(/\r$/,'');if(!raw.trim())return;out.total++;const line=i+1;let e;
+  try{e=JSON.parse(raw);}catch{out.invalid.push({line,reason:'不是有效的 JSON'});return;}
+  if(!e||typeof e!=='object'||Array.isArray(e)){out.invalid.push({line,reason:'不是物件'});return;}
+  if(typeof e.id!=='string'||!e.id.trim()){out.invalid.push({line,reason:'缺少 id'});return;}
+  const id=e.id,c=canon(e);
+  if(byId.has(id)){if(byId.get(id)===c)out.already++;else out.conflicts.push({line,id,reason:'帳本已有同 id 但內容不同'});return;}
+  if(schema&&validateEntry){const errs=validateEntry(e,schema);if(errs.length){out.invalid.push({line,id,reason:'不符 schema：'+errs.slice(0,3).join('；')});return;}}
+  if(e.import_key!=null&&!e.corrects&&keys.has(e.import_key)){out.duplicateImport.push({line,id,import_key:e.import_key});return;}
+  byId.set(id,c);if(e.import_key!=null&&!e.corrects)keys.add(e.import_key);out.merged.push(id);out.lines+=raw+'\n';});
+ return out;}
 // ---------- 後端 ----------
 function createBackend({store,prices,now=()=>new Date()}){
  let cache=null;
@@ -64,18 +85,25 @@ function createBackend({store,prices,now=()=>new Date()}){
    return {...await append([e]),mode};}
   throw fail('靜態版不支援這個功能：'+p,404);
  }
+ // 讀取 store 的收件匣（或使用者選的追加檔），在版本檢查下冪等合併。
+ let lastMerge=null;
+ async function mergeText(inboxText,source){const core=C();await snapshot();const schema=core.config.json(FILES.schema);let plan=null;
+  await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry});return {lines:plan.lines,result:plan};});
+  invalidate();const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
+ async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}
  async function saveExcluded(list){await store.saveAppSettings({...(await snapshot()).d.appSettings,excluded:list,updated_at:C().config.nowISO()});invalidate();}
- return {api,invalidate,exportFile,saveExcluded,snapshot};
+ return {api,invalidate,exportFile,saveExcluded,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
 }
 // ---------- 記憶體儲存（示範模式與測試）：與 Drive 相同的只追加語意 ----------
-function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},label='示範模式（假資料）'}){
+function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},inboxText=null,label='示範模式（假資料）'}){
  const st={journalText,version:1,appSettings};
  return {kind:'demo',label,fileName:'demo-journal.jsonl',
   async load(){return {journalText:st.journalText,settings,schema,template,vocab,appSettings:st.appSettings};},
   async append(build){const base=st.journalText,{lines,result}=await build(base);if(lines){if(st.journalText!==base)throw fail('帳本已被其他裝置修改，請重試',409);st.journalText=base+(base&&!base.endsWith('\n')?'\n':'')+lines;st.version++;}return result;},
   async saveAppSettings(v){st.appSettings=v;},
+  async loadInbox(){return inboxText==null?null:{name:'inbox-owen.jsonl（示範）',id:'demo',text:inboxText};},
   get text(){return st.journalText;}};
 }
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createBackend,createMemoryStore,createPriceSource,FILES});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,createBackend,createMemoryStore,createPriceSource,FILES});
 })(typeof globalThis!=='undefined'?globalThis:window);

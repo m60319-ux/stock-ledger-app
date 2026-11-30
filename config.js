@@ -3,5 +3,5 @@ window.STOCK_LEDGER_CONFIG={
  "googleClientId": "",
  "basePath": "",
  "priceBase": "./data/prices/",
- "builtAt": "2026-11-30T02:48:09.566Z"
+ "builtAt": "2026-11-30T03:11:58.006Z"
 };
