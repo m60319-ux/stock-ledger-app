@@ -10,8 +10,14 @@ on:
   workflow_dispatch:
     inputs:
       backfill:
-        description: '往回補齊幾個交易日'
+        description: '往回補齊到最近幾個交易日（約半年＝120）'
         default: '3'
+      chunk:
+        description: '每段最多新抓幾天（每段提交一次）'
+        default: '25'
+      chunks:
+        description: '這次最多跑幾段'
+        default: '1'
 permissions:
   contents: write
   pages: write
@@ -28,31 +34,33 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: 抓收盤價
+      # 不公開的代號放在 repo「secret」PRICE_OMIT：Actions 紀錄會遮成 ***（一般變數會被印出來）。沒設定就停止，避免公開。
+      # 分段：每段最多新抓 CHUNK 天就提交並推送一次，逾時或失敗最多損失一段。每日排程只補最近 3 天，很快結束。
+      - name: 抓收盤價（分段提交）
         if: github.event_name != 'push'
-        # 不公開的代號放在 repo「secret」PRICE_OMIT：Actions 紀錄會遮成 ***（一般變數會被印出來）。沒設定就停止，避免公開。
+        timeout-minutes: 110
         env:
           PRICE_OMIT: ${{ secrets.PRICE_OMIT }}
           BACKFILL: ${{ github.event.inputs.backfill || '3' }}
+          CHUNK: ${{ github.event.inputs.chunk || '3' }}
+          CHUNKS: ${{ github.event.inputs.chunks || '1' }}
         run: |
           if [ -z "$PRICE_OMIT" ]; then echo '::error::PRICE_OMIT 未設定，停止'; exit 1; fi
-          node tools/fetch-prices.mjs --out data/prices --backfill "$BACKFILL"
-      - name: 確認不公開代號不在資料裡
-        if: github.event_name != 'push'
-        env:
-          PRICE_OMIT: ${{ secrets.PRICE_OMIT }}
-        run: |
-          for s in $(printf '%s' "$PRICE_OMIT" | tr ',' ' '); do
-            if grep -rqF "\"$s\"" data/prices; then echo '::error::資料中出現不公開代號，停止'; exit 1; fi
-          done
-          echo '檢查通過'
-      - name: 提交收盤價
-        if: github.event_name != 'push'
-        run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add data
-          if git diff --cached --quiet; then echo '收盤價沒有變動'; else git commit -m "收盤價 $(TZ=Asia/Taipei date +%F)" && git push; fi
+          for i in $(seq 1 "$CHUNKS"); do
+            node tools/fetch-prices.mjs --out data/prices --backfill "$BACKFILL" --max-new "$CHUNK" --summary /tmp/summary.json
+            for s in $(printf '%s' "$PRICE_OMIT" | tr ',' ' '); do
+              if grep -rqF "\"$s\"" data/prices; then echo '::error::資料中出現不公開代號，停止'; exit 1; fi
+            done
+            git add data
+            if git diff --cached --quiet; then echo '收盤價沒有變動'; else
+              git commit -q -m "收盤價 $(TZ=Asia/Taipei date '+%F %H:%M')（第 $i 段）"
+              for t in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && break; sleep 5; done
+            fi
+            node -e "const s=require('/tmp/summary.json');console.log('### 收盤價第 $i 段\n新抓 '+s.fresh+' 天；資料範圍 '+s.first+' ～ '+s.last+'（'+s.tradingDays+' 個交易日）；最新一天 '+s.tickers+' 檔；連線失敗 '+s.errors+' 天；狀態 '+s.stop)" >> "$GITHUB_STEP_SUMMARY"
+            node -e "process.exit(require('/tmp/summary.json').stop==='max-new'?0:1)" || break
+          done
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
