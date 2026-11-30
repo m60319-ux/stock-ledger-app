@@ -1,0 +1,68 @@
+# 拾股靜態網站：每個交易日抓全市場收盤價（只有價格），然後部署到 GitHub Pages。
+# 推送網站檔案（main）時也會重新部署。不需要任何自訂密鑰：只用內建的 GITHUB_TOKEN。
+name: 收盤價與部署
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '40 6 * * 1-5'   # 台北 14:40（收盤資料通常 14:30 後公布）
+    - cron: '30 9 * * 1-5'   # 台北 17:30 再補一次
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: '往回補齊幾個交易日'
+        default: '3'
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 抓收盤價
+        if: github.event_name != 'push'
+        # 不公開的代號放在 repo「secret」PRICE_OMIT：Actions 紀錄會遮成 ***（一般變數會被印出來）。沒設定就停止，避免公開。
+        env:
+          PRICE_OMIT: ${{ secrets.PRICE_OMIT }}
+          BACKFILL: ${{ github.event.inputs.backfill || '3' }}
+        run: |
+          if [ -z "$PRICE_OMIT" ]; then echo '::error::PRICE_OMIT 未設定，停止'; exit 1; fi
+          node tools/fetch-prices.mjs --out data/prices --backfill "$BACKFILL"
+      - name: 確認不公開代號不在資料裡
+        if: github.event_name != 'push'
+        env:
+          PRICE_OMIT: ${{ secrets.PRICE_OMIT }}
+        run: |
+          for s in $(printf '%s' "$PRICE_OMIT" | tr ',' ' '); do
+            if grep -rqF "\"$s\"" data/prices; then echo '::error::資料中出現不公開代號，停止'; exit 1; fi
+          done
+          echo '檢查通過'
+      - name: 提交收盤價
+        if: github.event_name != 'push'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data
+          if git diff --cached --quiet; then echo '收盤價沒有變動'; else git commit -m "收盤價 $(TZ=Asia/Taipei date +%F)" && git push; fi
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
