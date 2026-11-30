@@ -92,8 +92,9 @@ function createBackend({store,prices,now=()=>new Date()}){
   invalidate();const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}
+ async function saveSettings(text){const r=await store.saveSettings(text);invalidate();return r;}
  async function saveExcluded(list){await store.saveAppSettings({...(await snapshot()).d.appSettings,excluded:list,updated_at:C().config.nowISO()});invalidate();}
- return {api,invalidate,exportFile,saveExcluded,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
+ return {api,invalidate,exportFile,saveExcluded,saveSettings,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
 }
 // ---------- 記憶體儲存（示範模式與測試）：與 Drive 相同的只追加語意 ----------
 function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},inboxText=null,label='示範模式（假資料）'}){
@@ -102,6 +103,8 @@ function createMemoryStore({journalText='',settings,schema,template,vocab,appSet
   async load(){return {journalText:st.journalText,settings,schema,template,vocab,appSettings:st.appSettings};},
   async append(build){const base=st.journalText,{lines,result}=await build(base);if(lines){if(st.journalText!==base)throw fail('帳本已被其他裝置修改，請重試',409);st.journalText=base+(base&&!base.endsWith('\n')?'\n':'')+lines;st.version++;}return result;},
   async saveAppSettings(v){st.appSettings=v;},
+  async saveSettings(text){settings=JSON.parse(text);st.hasSettings=true;return {created:true};},
+  async info(){return {journal:{createdTime:null,modifiedTime:null,bytes:null},hasSettings:!!st.hasSettings,email:null,name:null};},
   async loadInbox(){return inboxText==null?null:{name:'inbox-owen.jsonl（示範）',id:'demo',text:inboxText};},
   get text(){return st.journalText;}};
 }

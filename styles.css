@@ -68,6 +68,12 @@ main h1{font-size:22px}
 @media(max-width:360px){.tv{font-size:15px}.hname{font-size:15.5px}.hchg{min-width:0}}
 @media(min-width:760px){.hlist{grid-template-columns:1fr 1fr}.tiles.two{grid-template-columns:repeat(4,1fr)}}
 .excluded-tag{background:#ececec;color:#666;font-size:12px;font-weight:600;vertical-align:2px}.entry.excluded .card{opacity:.72;border-style:dashed}
+/* 頂列齒輪：更多・設定（匯入、不計入清單），桌機與手機都看得到 */
+.hdr-gear{color:#fff;border:1px solid rgba(255,255,255,.55);border-radius:999px;padding:5px 12px;min-height:36px;min-width:44px;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:15px;white-space:nowrap}
+.hdr-gear span[aria-hidden]{font-size:18px;line-height:1}
+.hdr-gear[aria-current]{background:#fff;color:var(--red);font-weight:700}
+@media(max-width:420px){.hdr-gear-text{display:none}}
+.warning [data-exclude]{margin:4px 0 8px}
 
 /* 靜態版（GitHub Pages）專用 */
 .static-screen{max-width:560px;margin:8px auto}.static-screen h1{font-size:22px;margin:6px 0 10px}

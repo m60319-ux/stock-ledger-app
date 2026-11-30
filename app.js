@@ -159,7 +159,9 @@ function negativeWarning() {
   const neg = filtered(state.ledger.positions || []).filter(p => p.Q < 0);
   // 沒有買進紀錄的賣出以成本 0 計入已實現，會讓已實現／總損益／報酬率偏高；把金額寫清楚。
   const zero = p => sum((state.ledger.realized || []).filter(r => r.account === p.account && r.symbol === p.symbol && !r.closed_lot && !r.cost), r => r.pnl);
-  return neg.length ? `<div class="warning" role="alert">${neg.map(p => `${escape(symText(p.symbol, p.name))}（${escape(p.account)}）庫存為 ${int(p.Q)} 股：賣出超過已記錄的買進，未列入庫存，請補登買進紀錄。${zero(p) ? `目前這些賣出以成本 0 計算，已實現與總損益因此多算約 ${int(zero(p))}。` : ''}`).join('<br>')}</div>` : '';
+  // 靜態版（Drive）：可一鍵把這檔加入不計入清單（先確認）
+  const canEx = !!window.LedgerSession?.backend?.saveExcluded && !state.status?.readonly;
+  return neg.length ? `<div class="warning" role="alert">${neg.map(p => `<p>${escape(symText(p.symbol, p.name))}（${escape(p.account)}）庫存為 ${int(p.Q)} 股：賣出超過已記錄的買進，未列入庫存，請補登買進紀錄${canEx ? '，或若這檔本來就不該算進拾股，把它加入不計入清單' : ''}。${zero(p) ? `目前這些賣出以成本 0 計算，已實現與總損益因此多算約 ${int(zero(p))}。` : ''}</p>${canEx ? `<button type="button" class="primary" data-exclude="${escape(p.symbol)}" data-exname="${escape(symText(p.symbol, p.name))}">加入不計入</button>` : ''}`).join('')}</div>` : '';
 }
 function accountBlock(title, a, {combined, note}) {
   if (!a) return `<section class="acct-block"><h2>${escape(title)}</h2>${empty('此分類尚無資料')}</section>`;
@@ -374,7 +376,7 @@ async function render(){
  const hash=location.hash||'#/holdings',[path,search='']=hash.slice(1).split('?'),parts=path.split('/').map(decodeURIComponent);let page=parts[1]||'holdings';
  if(state.status?.readonly&&page==='new')page='history'; // 遠端唯讀：不提供記一筆／更正
  // 底部分頁：交易（含記一筆／紀錄／分析／對帳／更多）、庫存（含個股頁）、實現、股利；帳戶總覽在頂部。
- const tab=TRADE_PAGES.includes(page)?'history':page==='stock'?'holdings':page;
+ const tab=page==='more'?'more':TRADE_PAGES.includes(page)?'history':page==='stock'?'holdings':page;
  document.querySelectorAll('[data-tab]').forEach(a=>{if(a.dataset.tab===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
  app.innerHTML=`<section data-page="${escape(routes.some(r=>r.startsWith('#/'+page))?page:'overview')}"><p>正在載入…</p></section>`;
  try{switch(page){case'overview':await overview();break;case'new':newEntry(new URLSearchParams(search));break;case'holdings':holdings();break;case'stock':await stock(parts);break;case'history':await history(new URLSearchParams(search));break;case'analysis':await analysis();break;case'reconcile':await reconcilePage();break;case'more':await more();break;case'realized':realizedPage();break;case'dividends':dividendsPage();break;default:await overview();}if(TRADE_PAGES.includes(page)&&version===renderVersion)app.querySelector('section')?.insertAdjacentHTML('afterbegin',subnav(page));if(version===renderVersion)window.LedgerHooks?.afterRender?.(page,app);}catch(e){app.innerHTML=`<section data-page="${escape(page)}"><h1>無法載入頁面</h1><div class="warning">${escape(e.message)}</div><button id="retry">重新載入</button></section>`;document.querySelector('#retry').onclick=()=>load();}finally{if(version===renderVersion)document.body.dataset.ready='1';}
@@ -453,3 +455,14 @@ document.querySelector('#account').onchange=event=>{state.account=event.target.v
 window.addEventListener('hashchange',()=>{if(state.ledger.accounts)render();});
 // 靜態版先顯示設定／登入畫面，準備好後由 boot.js 呼叫 ledgerReload()。
 if(!window.LEDGER_STATIC)load();
+
+// 負庫存警告上的「加入不計入」：確認後寫入 Drive 的 app-settings.json（舊的先備份），重新計算
+document.addEventListener('click', async e => {
+  const b = e.target.closest?.('[data-exclude]'); if (!b) return;
+  const backend = window.LedgerSession?.backend; if (!backend?.saveExcluded) return;
+  const symbol = b.dataset.exclude, name = b.dataset.exname || symbol;
+  if (!confirm(`把「${name}」加入不計入清單？\n\n紀錄仍保留在帳本，但不再計入庫存、已實現、股利、總損益與報酬率。之後可在「更多・設定 › 不計入清單」移除。`)) return;
+  b.disabled = true; b.textContent = '儲存中…';
+  try { const snap = await backend.snapshot(); const list = [...snap.ex.values()].filter(x => x.symbol !== symbol); list.push({symbol, name: name !== symbol ? name : null, reason: '庫存為負，加入不計入'}); await backend.saveExcluded(list); await load(); }
+  catch (err) { b.disabled = false; b.textContent = '加入不計入'; alert('儲存失敗：' + err.message); }
+});

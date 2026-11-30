@@ -54,7 +54,7 @@ function signInScreen(msg=''){screen('signin',`<h1>拾股</h1><p>用 Google 帳�
  document.querySelector('#reset-client').onclick=()=>{LS.removeItem('ledger.clientId');CFG.googleClientId?signInScreen('網站設定檔已內建用戶端 ID，清除只影響這台裝置的覆寫值'):setupScreen();};}
 // ---------- 連上 Drive ----------
 let drive=null;
-async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,onAuthError:()=>{token=null;}});screen('loading','<p>正在尋找 Google Drive 上的拾股帳本…</p>');
+async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,onAuthError:()=>{token=null;}});g.__ledgerDrive=drive;screen('loading','<p>正在尋找 Google Drive 上的拾股帳本…</p>');
  const {ids,duplicates}=await S().discover(drive);
  if(!ids.journal)return importScreen();
  const store=S().createDriveStore({drive,ids,defaults:await defaults(),storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
@@ -67,6 +67,13 @@ function fakePicker(drive){return new Promise(res=>{const files=[...drive.files.
  document.body.insertAdjacentHTML('beforeend',`<div class="fake-picker" role="dialog" aria-label="選擇檔案"><div class="fp-box"><h3>選擇要匯入的拾股檔案 <small>（示範：假的 Google Drive）</small></h3><p class="muted">我的雲端硬碟 › 拾股交接</p>${files.map(f=>`<label class="fp-row"><input type="checkbox" value="${esc(f.id)}"> 📄 ${esc(f.name)} <span class="muted">${(new TextEncoder().encode(f.text).length/1024).toFixed(1)} KB</span></label>`).join('')}<div class="actions"><button type="button" class="fp-cancel">取消</button><button type="button" class="primary fp-ok">選取</button></div></div></div>`);
  const el=document.querySelector('.fake-picker'),done=v=>{el.remove();res(v);};el.querySelector('.fp-cancel').onclick=()=>done([]);
  el.querySelector('.fp-ok').onclick=()=>done([...el.querySelectorAll('input:checked')].map(i=>{const f=drive.files.get(i.value);return {id:f.id,name:f.name};}));});}
+// Google Picker：只讀使用者選的檔案（drive.file）
+async function pickFromDrive(drv,fake){if(fake)return fakePicker(drv);
+  if(!CFG.googleApiKey)throw new Error('「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。請先用下方「從這台裝置選檔案」，或等 Jason 通知設定完成。');
+  await loadPickerApi();const tok=await getToken(),P=g.google.picker;
+  return new Promise((res,rej)=>{const view=new P.DocsView(P.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(false).setMode(P.DocsViewMode.LIST);
+   const picker=new P.PickerBuilder().setOAuthToken(tok).setDeveloperKey(CFG.googleApiKey).setAppId(String(CFG.googleAppId||(clientId().split('-')[0]))).setOrigin(location.origin).setLocale('zh-TW').setTitle('選擇要匯入的拾股檔案').addView(view).addView(new P.DocsView(P.ViewId.RECENTLY_PICKED)).enableFeature(P.Feature.MULTISELECT_ENABLED)
+    .setCallback(d=>{if(d[P.Response.ACTION]===P.Action.PICKED)res((d[P.Response.DOCUMENTS]||[]).map(x=>({id:x[P.Document.ID],name:x[P.Document.NAME],mimeType:x[P.Document.MIME_TYPE]})));else if(d[P.Response.ACTION]===P.Action.CANCEL)res([]);}).build();picker.setVisible(true);});}
 function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive</h1>${demoImport?`<div class="demo-banner">${demoPicker?'示範：從假的 Google Drive 選檔匯入（假資料，不會連到 Google）。':'示範匯入：檔案只上傳到這個分頁裡的「假 Drive」，不會連到 Google。可用來確認行數與 SHA-256 比對。'}</div>`:''}<p>Drive 上還沒有拾股帳本。請選擇帳本檔案，App 會在你的 Drive 建立「拾股」資料夾並上傳一份，上傳後自動下載比對行數、位元組數與 SHA-256。原始檔案不會被修改或刪除。</p>
  <section class="card" id="drive-pick"><h2>從 Google Drive 選檔案匯入</h2><p class="muted">選 Drive 上已放好的 journal（.jsonl）與 settings.json（可一次選兩個，例如「拾股交接」資料夾）。拾股只會讀取你選的檔案，不會修改或刪除它們。</p>
  <button type="button" id="pick-drive" class="primary">從 Google Drive 選檔案</button><div id="pick-note" class="muted" role="status"></div></section>
@@ -99,40 +106,68 @@ function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive<
    else if(kind){try{JSON.parse(text);}catch{msgs.push(d.name+' 不是有效的 JSON');continue;}driveFiles[kind]=text;driveNames[kind]=d.name;driveShas[kind]=sha;}
    else msgs.push(d.name+'：看不出是帳本或設定檔，已略過');}
   showPicked();note.textContent=msgs.join('；')||(picked?'已讀取。請核對下方行數與 SHA-256，填好「不計入」後按「上傳到 Google Drive」。':'還沒選到帳本（journal）。');}
- async function openPicker(){if(demoPicker)return fakePicker(drive);
-  if(!CFG.googleApiKey)throw new Error('「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。請先用下方「從這台裝置選檔案」，或等 Jason 通知設定完成。');
-  await loadPickerApi();const tok=await getToken(),P=g.google.picker;
-  return new Promise((res,rej)=>{const view=new P.DocsView(P.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(false).setMode(P.DocsViewMode.LIST);
-   const picker=new P.PickerBuilder().setOAuthToken(tok).setDeveloperKey(CFG.googleApiKey).setAppId(String(CFG.googleAppId||(clientId().split('-')[0]))).setOrigin(location.origin).setLocale('zh-TW').setTitle('選擇要匯入的拾股檔案').addView(view).addView(new P.DocsView(P.ViewId.RECENTLY_PICKED)).enableFeature(P.Feature.MULTISELECT_ENABLED)
-    .setCallback(d=>{if(d[P.Response.ACTION]===P.Action.PICKED)res((d[P.Response.DOCUMENTS]||[]).map(x=>({id:x[P.Document.ID],name:x[P.Document.NAME],mimeType:x[P.Document.MIME_TYPE]})));else if(d[P.Response.ACTION]===P.Action.CANCEL)res([]);}).build();picker.setVisible(true);});}
+ const openPicker=()=>pickFromDrive(drive,demoPicker);
  const pickBtn=document.querySelector('#pick-drive');
  if(isMobile())note.innerHTML='這台看起來是手機或平板：Google 官方不支援在手機瀏覽器使用 Drive 選檔視窗，可能打不開。<b>建議用電腦瀏覽器開這個網站</b>完成這一次匯入；或改用下方「從這台裝置選檔案」。';
  if(!CFG.googleApiKey&&!demoPicker)note.textContent='「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。目前請用下方「從這台裝置選檔案」。';
  pickBtn.onclick=async()=>{pickBtn.disabled=true;try{const docs=await openPicker();if(docs.length){note.textContent='讀取中…';await usePicked(docs);}}catch(e){note.textContent=e.message;}finally{pickBtn.disabled=false;}};
  document.querySelector('#blank').onclick=()=>run('',{},[]);}
 // ---------- 「更多」頁：靜態版專用（Drive 狀態、不計入清單、匯出、登出） ----------
+const fmtTpe=iso=>{if(!iso)return '—';const t=new Date(Date.parse(iso)+8*3600e3),p=n=>String(n).padStart(2,'0');return `${t.getUTCFullYear()}/${p(t.getUTCMonth()+1)}/${p(t.getUTCDate())} ${p(t.getUTCHours())}:${p(t.getUTCMinutes())}`;};
+// 「代號 名稱」每行一筆（例：1234 某某股票），代號轉大寫
+const parseExLines=text=>String(text||'').split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{const [symbol,...rest]=l.split(/\s+/);return {symbol:symbol.toUpperCase(),name:rest.join(' ')||null,reason:null};}).filter(x=>/^[0-9A-Z]{4,6}$/.test(x.symbol));
+let demoDrive=null,lastImportHtml='';
+async function demoPickDrive(){if(demoDrive)return demoDrive;demoDrive=S().createMemoryDrive();const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=demoDrive.addUserFile('拾股交接','',null);demoDrive.files.get(folder.id).folder=true;demoDrive.addUserFile('journal-示範.jsonl',j,folder.id);demoDrive.addUserFile('settings-示範.json',st,folder.id);return demoDrive;}
 async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;const {backend,store}=sess,inboxId=store.ids?.[S().INBOX]||(store.loadInbox&&store.kind==='demo'?'示範':null),snap=await backend.snapshot(),list=[...snap.ex.values()],status=await backend.api('/api/prices/status');
- root.innerHTML=`<section data-page="more"><h1>更多</h1>
- <h2>資料存放</h2><p>${esc(store.label)}${store.kind==='drive'?'：我的雲端硬碟／拾股／journal.jsonl（每天第一次寫入前自動備份到「拾股備份」）':''}</p><p class="muted">共 ${snap.loaded.entries.length} 行紀錄${snap.loaded.errors.length?'，壞行 '+snap.loaded.errors.length:''}。</p>
- <h2>不計入拾股的標的</h2><p class="muted">列在這裡的標的，紀錄仍保留在帳本（列表標「不計入」），但不計入庫存、已實現、股利、總損益、報酬率與帳戶總覽。</p>
- <form id="ex-form" class="card"><div id="ex-rows">${(list.length?list:[{}]).map(x=>exRow(x)).join('')}</div><div class="actions"><button type="button" id="ex-add">＋ 新增一列</button><button class="primary">儲存設定</button></div><p role="status" class="form-status"></p></form>
+ const info=store.info?await store.info().catch(()=>null):null,isDemo=store.kind==='demo',lines=snap.loaded.entries.length;
+ root.innerHTML=`<section data-page="more"><h1>更多・設定</h1>
+ <h2>Google 帳號</h2><div class="card">${isDemo?'<p>示範模式（假資料，沒有登入 Google）。</p><p><a class="button" href="./">離開示範模式，以 Google 登入</a></p>':`<p>已以 Google 登入${info?.email?'：<b>'+esc(info.email)+'</b>':''}</p><div class="actions"><button id="signout">登出 Google</button></div>`}</div>
+ <h2 id="import">匯入到 Google Drive（從 Google Drive 選檔案）</h2><div class="card">
+ <p><b>${isDemo?'示範帳本':'已匯入：'+esc(fmtTpe(info?.journal?.createdTime))}，${lines} 行</b>${snap.loaded.errors.length?'，壞行 '+snap.loaded.errors.length:''}</p>
+ <p class="muted">${esc(store.label)}${store.kind==='drive'?'：我的雲端硬碟／拾股／journal.jsonl（每天第一次寫入前自動備份到「拾股備份」）':''}</p>
+ <p class="muted">可以再選檔案：帳本（.jsonl）只會<b>追加帳本裡還沒有的紀錄</b>（依 id 比對；同 id 內容相同略過、內容不同列為衝突不合併；import_key 已存在略過），不會覆寫或重複。settings.json 會更新帳戶費率設定（舊的先備份到「拾股備份」）。app-settings.json 只會把它的不計入清單合併進來。</p>
+ <div class="actions"><button type="button" id="more-pick" class="primary">從 Google Drive 選檔案</button><label class="button">從這台裝置選檔案<input type="file" id="more-file" multiple hidden></label></div>
+ <div id="import-result" role="status">${lastImportHtml}</div></div>
+ <h2>帳戶費率設定（settings.json）</h2><p>${info?.hasSettings||isDemo?'已匯入。':'<b>尚未匯入</b>：目前使用網站內建的預設費率。'}</p><p class="muted">影響新增買賣時試算的手續費／證交稅，以及庫存「損益試算」扣的預估賣出費用；不影響已記錄的金額。可在上方選交接資料夾裡的 settings 檔匯入。</p>
+ <h2 id="excluded">不計入清單</h2><p class="muted">列在這裡的標的，紀錄仍保留在帳本（列表標「不計入」），但不計入庫存、已實現、股利、總損益、報酬率與帳戶總覽。改動會先把舊的 app-settings.json 備份到「拾股備份」。</p>
+ <form id="ex-quick" class="card"><label>快速加入（每行一筆：代號 名稱，例如「1234 某某股票」）<textarea name="lines" rows="2" placeholder="1234 某某股票"></textarea></label><div class="actions"><button class="primary">加入不計入</button></div><p role="status" class="form-status"></p></form>
+ <form id="ex-form" class="card"><div id="ex-rows">${(list.length?list:[{}]).map(x=>exRow(x)).join('')}</div><div class="actions"><button type="button" id="ex-add">＋ 新增一列</button><button class="primary">儲存清單</button></div><p role="status" class="form-status"></p></form>
  <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>
  <h2>Owen 收件匣與追加檔</h2><p class="muted">Owen 只追加到 Drive「拾股／inbox-owen.jsonl」，網站每次開啟時依 id 合併進帳本（同 id 不會重複；內容不同的同 id 視為衝突、不合併）。收件匣本身網站只讀不改。</p>
  <p>${inboxId?'收件匣檔案 ID：<code>'+esc(inboxId)+'</code>':'（這個儲存體沒有收件匣）'}</p>
  <div id="merge-report">${mergeReport(backend.lastMerge)}</div>
  <div class="actions"><button id="merge-now">立即檢查收件匣</button><label class="button">匯入追加檔（.jsonl）<input type="file" id="delta-file" hidden></label></div><p role="status" class="form-status" id="merge-status"></p>
  <h2>匯出</h2><div class="actions"><button id="dl-jsonl">下載 journal.jsonl</button><button id="dl-csv">下載 CSV</button></div>
- ${store.kind==='drive'?'<h2>帳號</h2><div class="actions"><button id="signout">登出 Google</button></div>':'<h2>示範模式</h2><p><a class="button" href="./">離開示範模式</a></p>'}
  <p class="muted">${esc(CFG.builtAt?'版本 '+CFG.builtAt.slice(0,16).replace('T',' ')+' UTC':'')}</p></section>`;
+ const saveList=async(rows,st)=>{st.textContent='儲存中…';try{await backend.saveExcluded(rows);st.textContent='已儲存';await g.ledgerReload();}catch(err){st.textContent=err.message;}};
+ const quick=root.querySelector('#ex-quick');quick.onsubmit=async e=>{e.preventDefault();const add=parseExLines(quick.elements.lines.value),st=quick.querySelector('.form-status');if(!add.length){st.textContent='請輸入「代號 名稱」，例如 1234 某某股票';return;}
+  const m=new Map(list.map(x=>[x.symbol,x]));for(const x of add)m.set(x.symbol,{...m.get(x.symbol),...x,name:x.name||m.get(x.symbol)?.name||null});await saveList([...m.values()],st);};
  const form=root.querySelector('#ex-form');root.querySelector('#ex-add').onclick=()=>root.querySelector('#ex-rows').insertAdjacentHTML('beforeend',exRow({}));
  root.querySelector('#ex-rows').onclick=e=>{if(e.target.matches('[data-ex-del]'))e.target.closest('.ex-row').remove();};
  form.onsubmit=async e=>{e.preventDefault();const rows=[...form.querySelectorAll('.ex-row')].map(r=>({symbol:r.querySelector('[name=symbol]').value.trim().toUpperCase(),name:r.querySelector('[name=name]').value.trim()||null,reason:r.querySelector('[name=reason]').value.trim()||null})).filter(x=>x.symbol);
-  const st=form.querySelector('.form-status');st.textContent='儲存中…';try{await backend.saveExcluded(rows);st.textContent='已儲存';await g.ledgerReload();}catch(err){st.textContent=err.message;}};
+  await saveList(rows,form.querySelector('.form-status'));};
+ // 匯入（再次選檔）：帳本走 id 合併；settings 備份後更新；app-settings 只合併不計入清單
+ const out=root.querySelector('#import-result');
+ async function importFiles(files){const msgs=[];let reload=false;
+  for(const f of files){let text;try{text=S().decodeExact(f.bytes).text;}catch(e){msgs.push(`${esc(f.name)}：${esc(e.message)}`);continue;}
+   const kind=S().classifyImportFile(f.name,text);
+   if(kind==='journal'){const r=await backend.mergeText(text,f.name);reload||=r.merged.length>0;msgs.push(`<b>${esc(f.name)}</b>：共 ${r.total} 行；新增 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?`、import_key 重複略過 ${r.duplicateImport.length} 筆`:''}${r.conflicts.length?`、<span class="fail">衝突 ${r.conflicts.length} 筆（未合併）</span>`:''}${r.invalid.length?`、<span class="fail">壞行 ${r.invalid.length}</span>`:''}。${r.merged.length?'':'帳本沒有變動。'}`+mergeReport(r).replace(/^<p>.*?<\/p>/,''));}
+   else if(kind==='settings'){if(!confirm(`用「${f.name}」更新帳戶費率設定？舊的 settings.json 會先備份到「拾股備份」。`)){msgs.push(`${esc(f.name)}：已取消`);continue;}
+    try{const r=await backend.saveSettings(text);reload=true;msgs.push(`<b>${esc(f.name)}</b>：帳戶費率設定已${r.created?'匯入':'更新（舊的已備份）'}。`);}catch(e){msgs.push(`${esc(f.name)}：${esc(e.message)}`);}}
+   else if(kind==='app'){let j;try{j=JSON.parse(text);}catch{msgs.push(`${esc(f.name)}：不是有效的 JSON`);continue;}const add=[...g.LedgerCore.exclude.parseExcluded(j).values()];const m=new Map(list.map(x=>[x.symbol,x]));let n=0;for(const x of add)if(!m.has(x.symbol)){m.set(x.symbol,x);n++;}
+    if(n){await backend.saveExcluded([...m.values()]);reload=true;}msgs.push(`<b>${esc(f.name)}</b>：不計入清單新增 ${n} 筆${n?'':'（都已在清單）'}。`);}
+   else msgs.push(`${esc(f.name)}：看不出是帳本或設定檔，已略過（schema／template／vocab 用內建版本）。`);}
+  lastImportHtml=`<p class="muted">上次匯入結果（${esc(fmtTpe(new Date().toISOString()))}）：</p>`+msgs.map(m=>`<div class="card">${m}</div>`).join('');out.innerHTML=lastImportHtml;if(reload)await g.ledgerReload();}
+ const pickBtn=root.querySelector('#more-pick');
+ pickBtn.onclick=async()=>{pickBtn.disabled=true;out.textContent='';try{const drv=isDemo?await demoPickDrive():g.__ledgerDrive;const docs=await pickFromDrive(drv,isDemo);if(!docs.length)return;out.textContent='讀取中…';const files=[];for(const d of docs)files.push({name:d.name,bytes:await drv.downloadBytes(d.id)});await importFiles(files);}catch(e){out.textContent=e.message;}finally{pickBtn.disabled=false;}};
+ if(isMobile())pickBtn.insertAdjacentHTML('afterend','<p class="muted">手機瀏覽器可能打不開 Google 選檔視窗，建議用電腦，或用「從這台裝置選檔案」。</p>');
+ root.querySelector('#more-file').onchange=async e=>{const files=[];for(const f of e.target.files)files.push({name:f.name,bytes:new Uint8Array(await f.arrayBuffer())});e.target.value='';try{await importFiles(files);}catch(err){out.textContent=err.message;}};
  const dl=async(kind,name,type)=>{const text=await backend.exportFile(kind),a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);};
  root.querySelector('#dl-jsonl').onclick=()=>dl('jsonl','journal.jsonl','application/x-ndjson');root.querySelector('#dl-csv').onclick=()=>dl('csv','journal.csv','text/csv');
  const ms=root.querySelector('#merge-status'),show=r=>{root.querySelector('#merge-report').innerHTML=mergeReport(r);};
  root.querySelector('#merge-now').onclick=async()=>{ms.textContent='檢查中…';try{const r=await backend.mergeInbox();ms.textContent=r?'完成':'沒有收件匣';if(r){show(r);if(r.merged.length)await g.ledgerReload();}}catch(e){ms.textContent=e.message;}};
  root.querySelector('#delta-file').onchange=async e=>{const f=e.target.files[0];if(!f)return;ms.textContent='合併中…';try{const {text}=S().decodeExact(new Uint8Array(await f.arrayBuffer()));const r=await backend.mergeText(text,f.name);show(r);ms.textContent='完成';if(r.merged.length)await g.ledgerReload();}catch(err){ms.textContent=err.message;}};
+ if(location.hash.includes('focus=excluded'))root.querySelector('#excluded')?.scrollIntoView();
  const so=root.querySelector('#signout');if(so)so.onclick=()=>{try{if(token)g.google?.accounts?.oauth2?.revoke(token,()=>{});}catch{}token=null;location.reload();};}
 const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`)].map(t=>`<div class="warning">${t}</div>`).join('')}`;
 const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value="${esc(x.symbol||'')}" autocomplete="off"></label><label>名稱<input name="name" value="${esc(x.name||'')}"></label><label>原因<input name="reason" value="${esc(x.reason||'')}"></label><button type="button" data-ex-del>移除</button></div>`;

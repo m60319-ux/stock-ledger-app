@@ -5,7 +5,7 @@
 const API='https://www.googleapis.com/drive/v3',UP='https://www.googleapis.com/upload/drive/v3';
 const TAG='stockLedgerApp',ROLE='stockLedger';
 const fail=(m,s=400,code)=>Object.assign(new Error(m),{status:s,code});
-const META='id,name,version,headRevisionId,modifiedTime,size,appProperties,parents';
+const META='id,name,version,headRevisionId,modifiedTime,createdTime,size,appProperties,parents';
 // 字串以 UTF-8 計算；ArrayBuffer／Uint8Array 直接算原始位元組
 const toBytes=d=>typeof d==='string'?new TextEncoder().encode(d):d instanceof Uint8Array?d:new Uint8Array(d);
 async function sha256(data){const b=await g.crypto.subtle.digest('SHA-256',toBytes(data));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
@@ -29,6 +29,7 @@ function createDriveClient({getToken,fetchImpl=g.fetch?.bind(g),onAuthError}){
   createFolder:(name,role,parent)=>req(`${API}/files?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',appProperties:{[TAG]:'1',[ROLE]:role},...(parent?{parents:[parent]}:{})})}),
   create:(name,role,parent,text,mime='text/plain')=>{const b='ledger'+Math.random().toString(16).slice(2);const body=`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({name,mimeType:mime,appProperties:{[TAG]:'1',[ROLE]:role},parents:[parent]})}\r\n--${b}\r\nContent-Type: ${mime}; charset=UTF-8\r\n\r\n${text}\r\n--${b}--`;return req(`${UP}/files?uploadType=multipart&fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body});},
   update:(id,text,mime='text/plain')=>req(`${UP}/files/${id}?uploadType=media&fields=${q(META)}`,{method:'PATCH',headers:{'Content-Type':mime+'; charset=UTF-8'},body:text}),
+  about:()=>req(`${API}/about?fields=${q('user(emailAddress,displayName)')}`).then(x=>x.user||null),
   copy:(id,name,parent)=>req(`${API}/files/${id}/copy?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parents:[parent],appProperties:{[TAG]:'1',[ROLE]:'backup'}})})
  };
 }
@@ -82,14 +83,24 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
    if(check!==next){if(check.startsWith(next))return result;throw fail('寫入後下載比對不一致，請重新整理後確認',409,'VERIFY');}
    return result;}
   throw fail('帳本一直被其他裝置更新，請稍後再試',409,'BUSY');}
+ // 覆寫設定檔前先把舊的複製一份到「拾股備份」（檔名加台北時間），從不刪除
+ const stamp=()=>new Date(+now()+28800000).toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-');
+ async function backupCopy(id,base){if(!ids.backups||!id)return null;return drive.copy(id,`${base}-${stamp()}.json`,ids.backups);}
  async function saveAppSettings(v){const text=JSON.stringify(v,null,2);
   if(!ids.app){const f=await drive.create(NAMES.app,'app',ids.folder,text,'application/json');ids.app=f.id;appVersion=f.version;return;}
   const m=await drive.meta(ids.app);if(appVersion!=null&&String(m.version)!==String(appVersion))throw fail('設定已在其他裝置修改，請重新整理後再改',409);
+  await backupCopy(ids.app,'app-settings');
   const r=await drive.update(ids.app,text,'application/json');appVersion=r.version;}
+ // 匯入帳戶費率設定（settings.json）：已有就先備份再覆寫，沒有就建立
+ async function saveSettings(text){parseJSON(text,'settings.json');
+  if(ids.settings){await backupCopy(ids.settings,'settings');await drive.update(ids.settings,text,'application/json');return {created:false};}
+  const f=await drive.create(NAMES.settings,'settings',ids.folder,text,'application/json');ids.settings=f.id;return {created:true};}
+ async function info(){const [m,user]=await Promise.all([drive.meta(ids.journal),drive.about?drive.about().catch(()=>null):null]);
+  return {journal:{createdTime:m.createdTime||null,modifiedTime:m.modifiedTime||null,bytes:Number(m.size)||null},hasSettings:!!ids.settings,email:user?.emailAddress||null,name:user?.displayName||null};}
  // Owen 收件匣：網站只讀不寫（只有 Owen 追加）；舊帳本沒有時由網站建立空檔（drive.file 只能讀本 App 建立的檔案）
  async function ensureInbox(){if(ids[INBOX]||!ids.folder)return ids[INBOX]||null;const f=await drive.create(NAMES[INBOX],INBOX,ids.folder,'');ids[INBOX]=f.id;return f.id;}
  async function loadInbox(){if(!ids[INBOX])return null;return {name:NAMES[INBOX],id:ids[INBOX],text:await drive.download(ids[INBOX])};}
- return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,loadInbox,ensureInbox,ids};
+ return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,saveSettings,info,loadInbox,ensureInbox,ids};
 }
 // 從 Google Drive 選來的檔案：依內容（必要時參考檔名）判斷是帳本還是設定檔。只讀、不改。
 function classifyImportFile(name,text){const n=String(name||'').toLowerCase(),t=String(text||'').replace(/^\uFEFF/,'');
@@ -98,12 +109,13 @@ function classifyImportFile(name,text){const n=String(name||'').toLowerCase(),t=
  if(!t.trim())return n.endsWith('.jsonl')?'journal':null;
  let j;try{j=JSON.parse(t);}catch{return null;}if(!j||typeof j!=='object'||Array.isArray(j))return null;
  if(j.properties&&j.properties.action)return 'schema';
+ if(Array.isArray(j.excluded)||/app-settings/.test(n))return 'app';
  if('commission_rate' in j||'tax_rates' in j||'initial_capital' in j||/settings/.test(n))return 'settings';
  if(/vocab/.test(n))return 'vocab';if(/template/.test(n))return 'template';return null;}
 // 記憶體裡的「假 Google Drive」：介面與 createDriveClient 相同，給示範匯入（?demo=import）與測試用，不連網。
 function createMemoryDrive(){const files=new Map();let n=0,rev=0;
- const meta=f=>({id:f.id,name:f.name,version:String(f.version),headRevisionId:f.revs.at(-1).id,modifiedTime:f.modifiedTime,size:String(toBytes(f.text).length),appProperties:{...f.appProperties},parents:[...f.parents]});
- const mk=(name,appProperties,parents,text)=>{const id='mem'+(++n),f={id,name,appProperties,parents,text,version:1,revs:[{id:'r'+(++rev),text}],modifiedTime:new Date(Date.now()+n).toISOString()};files.set(id,f);return meta(f);};
+ const meta=f=>({id:f.id,name:f.name,version:String(f.version),headRevisionId:f.revs.at(-1).id,modifiedTime:f.modifiedTime,createdTime:f.createdTime,size:String(toBytes(f.text).length),appProperties:{...f.appProperties},parents:[...f.parents]});
+ const mk=(name,appProperties,parents,text)=>{const id='mem'+(++n),f={id,name,appProperties,parents,text,version:1,revs:[{id:'r'+(++rev),text}],modifiedTime:new Date(Date.now()+n).toISOString()};f.createdTime=f.modifiedTime;files.set(id,f);return meta(f);};
  const get=id=>{const f=files.get(id);if(!f)throw fail('Google Drive 錯誤 404',404);return f;};
  return {files,
   list:async q=>{const m=q.match(/name='([^']+)' and '([^']+)' in parents/);return [...files.values()].filter(f=>m?f.name===m[1]&&f.parents.includes(m[2]):f.appProperties[TAG]==='1').map(meta);},
@@ -113,6 +125,7 @@ function createMemoryDrive(){const files=new Map();let n=0,rev=0;
   create:async(name,role,parent,text)=>mk(name,{[TAG]:'1',[ROLE]:role},[parent],text),
   update:async(id,text)=>{const f=get(id);f.text=text;f.version++;f.revs.push({id:'r'+(++rev),text});f.modifiedTime=new Date().toISOString();return meta(f);},
   copy:async(id,name,parent)=>mk(name,{[TAG]:'1',[ROLE]:'backup'},[parent],get(id).text),
+  about:async()=>({emailAddress:'示範帳號（假的 Drive）',displayName:'示範帳號'}),
   // 示範：使用者自己（或 Jason 用連接器）放進 Drive 的檔案，沒有本 App 的標記
   addUserFile:(name,text,parent)=>{const m=mk(name,{},parent?[parent]:[],text);return m;}};}
 g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
