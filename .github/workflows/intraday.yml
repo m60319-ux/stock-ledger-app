@@ -1,0 +1,56 @@
+# 拾股盤中快照：交易日台北 09:00–13:30 每 30 分鐘抓全市場盤中成交價（延遲報價），寫到「intraday」分支的 quotes.json。
+# 只推送到 intraday 分支，不推 main、不重新部署 GitHub Pages（Pages 只在 main 有推送時部署）。網站從
+# raw.githubusercontent.com/<owner>/<repo>/intraday/quotes.json 讀取（CDN 快取約 5 分鐘）。
+# GitHub 排程是「盡力而為」：常延遲 5–30 分鐘，偶爾整次跳過。週末、休市日、時段外，腳本會直接結束不抓。
+# 13:30 那一次會等到 13:31 收盤集合競價撮合完成後再抓（最多重試到 13:40），標記為收盤快照。
+# 每日收盤價（收盤價與部署 workflow）不受影響、照常執行。
+name: 盤中快照
+on:
+  schedule:
+    - cron: '0,30 1-5 * * 1-5'   # UTC 01:00–05:30 ＝ 台北 09:00–13:30，每 30 分鐘
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: intraday
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 準備 intraday 分支
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin intraday >/dev/null; then
+            git fetch -q --depth 1 origin intraday && git worktree add -q ../intraday FETCH_HEAD && git -C ../intraday switch -q -c intraday
+          else
+            git worktree add -q --orphan -b intraday ../intraday
+          fi
+      - name: 抓盤中快照
+        env:
+          PRICE_OMIT: ${{ secrets.PRICE_OMIT }}
+        run: |
+          if [ -z "$PRICE_OMIT" ]; then echo '::error::PRICE_OMIT 未設定，停止'; exit 1; fi
+          node tools/fetch-intraday.mjs --out ../intraday --list data/prices/latest.json --summary /tmp/summary.json
+          for s in $(printf '%s' "$PRICE_OMIT" | tr ',' ' '); do
+            if grep -qF "\"$s\"" ../intraday/*.json 2>/dev/null; then echo '::error::資料中出現不公開代號，停止'; exit 1; fi
+          done
+          node -e "const s=require('/tmp/summary.json');console.log('### 盤中快照\n'+s.message)" >> "$GITHUB_STEP_SUMMARY"
+      - name: 推送到 intraday 分支（不觸發部署）
+        working-directory: ../intraday
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo '沒有變動'; exit 0; fi
+          git commit -q -m "盤中快照 $(TZ=Asia/Taipei date '+%F %H:%M')"
+          for t in 1 2 3; do
+            git push -q origin HEAD:intraday && exit 0
+            git fetch -q --depth 1 origin intraday && git rebase -q FETCH_HEAD || true
+            sleep 5
+          done
+          exit 1

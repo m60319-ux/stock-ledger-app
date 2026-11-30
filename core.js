@@ -392,4 +392,87 @@ const withoutExcluded=(entries,ex)=>ex.size?entries.filter(e=>!isExcluded(e,ex))
 module.exports={parseExcluded,loadExcluded,isExcluded,withoutExcluded};
 
 });
-const core={};for(const m of ["journal","fees","ledger","vocab","schema","autofill","outcomes","patterns","csv","exclude"])core[m]=require('./'+m);core.config=require('./config');g.LedgerCore=core;})(typeof globalThis!=='undefined'?globalThis:window);
+define("./broker-export",function(require,module,exports){
+// 券商格式 CSV 匯出：重現富邦匯出檔（inventory／realized／dividends-<帳戶>帳戶-YYYYMMDD.csv）的欄位、格式與編碼。
+// 原始檔：UTF-8 含 BOM、LF 換行、最後一行沒有換行、不加引號；金額欄是 Python 浮點字串（1429.0、18.31），股數是整數。
+// 只讀日誌，不寫任何檔案。
+const {resolve}=require('./journal');
+const {floor,sharesOf,securityType,estCommission,estTax}=require('./fees');
+const HEADERS={
+ inventory:['投資帳戶','股票代碼','股票名稱','交易類型','交易日期','庫存股數','成交價格','持有成本','現價','損益試算','*年化/報酬率','手續費','証交稅','借券費','備註'],
+ realized:['投資帳戶','股票代碼','股票名稱','交易類型','成交日期','成交股數','成交價格','投資成本','實現損益','*年化/報酬率','買手續費','賣手續費','証交稅','備註','借券費','利息'],
+ dividends:['投資帳戶','股票代碼','股票名稱','配發日期','配發股數','配發現金','其他費用','備註'],
+};
+const TYPES=Object.keys(HEADERS);
+const clean=x=>{const v=Math.round(x*1e4)/1e4;return Object.is(v,-0)?0:v;};
+// 浮點欄：整數補 .0（1429 → 1429.0），其餘保留原小數（18.31、124.7）。
+function fmtFloat(x){if(x==null||x===''||!Number.isFinite(Number(x)))return '';const v=clean(Number(x));return Number.isInteger(v)?v.toFixed(1):String(v);}
+function fmtInt(x){if(x==null||!Number.isFinite(Number(x)))return '';const v=Math.round(Number(x));return String(Object.is(v,-0)?0:v);}
+const dateOf=e=>String(e.datetime||'').slice(0,10);
+const dayMs=864e5;
+// 損益試算：券商無條件捨去「往零」（負數 −311.7 → −311），以未取整成本計；2026-11-03 檔 71 列中 70 列吻合。
+const trunc=x=>Math.trunc(x+(x<0?-1e-9:1e-9));
+// 年化（複利）＝ (1+報酬率)^(365/持有天數) − 1；券商在年化低於 −50% 或持有天數 ≤ 0 時顯示「-」。
+function annualized(ret,days){if(!(days>0)||!Number.isFinite(ret)||ret<=-1)return '-';const a=((1+ret)**(365/days)-1)*100;return !Number.isFinite(a)||a< -50?'-':a.toFixed(2);}
+const ratio=(ann,ret)=>`${ann} / ${(ret*100).toFixed(2)}%`;
+function cell(v){v=v==null?'':String(v);return /[",\r\n]/.test(v)?'"'+v.replaceAll('"','""')+'"':v;}
+function toCSV(type,rows){return '\uFEFF'+[HEADERS[type],...rows.map(r=>HEADERS[type].map(h=>r[h]))].map(r=>r.map(cell).join(',')).join('\n');}
+function isoAsof(asof){if(!/^\d{8}$/.test(asof))throw Object.assign(Error('日期格式無效'),{status:400});return `${asof.slice(0,4)}-${asof.slice(4,6)}-${asof.slice(6)}`;}
+function priceOf(prices,account,symbol){const v=prices?.[account+'|'+symbol]??prices?.[symbol];if(v==null)return null;const close=typeof v==='number'?v:v.close;return Number.isFinite(close)?close:null;}
+const rawOf=(e,field)=>e.import_raw&&Object.hasOwn(e.import_raw,field)?e.import_raw:null;
+// 依帳戶重播有效紀錄（更正鏈已由 resolve 取代原始紀錄），庫存以先進先出（FIFO）批次扣減。
+function build(entries,{account,settings={},prices={},asof,names={},excludeIds}={}){
+ if(!account)throw Object.assign(Error('請指定帳戶'),{status:400});
+ const asofDate=isoAsof(asof),asofMs=Date.parse(asofDate);
+ const lineOf=new Map(entries.map((e,i)=>[e.id,e._line??i+1]));
+ const effective=resolve(entries).effective.filter(e=>e.executed===true&&e.account===account&&dateOf(e)&&dateOf(e)<=asofDate&&!(excludeIds&&excludeIds.has(e.id)));
+ const order=e=>lineOf.get(e._origin_id)??lineOf.get(e.id)??0;
+ effective.sort((a,b)=>dateOf(a).localeCompare(dateOf(b))||order(a)-order(b));
+ const lots=new Map(),realized=[],dividends=[],warnings=[];
+ const nameOf=e=>(typeof e.name==='string'&&e.name.trim())||names[e.symbol]||'';
+ for(const e of effective){
+  const q=sharesOf(e),key=e.symbol,list=lots.get(key)||[];lots.set(key,list);
+  if(e.action==='買'){
+   if(e.closed_lot)continue; // 已平倉的買入：成本已併入已實現損益那一筆
+   const cost=e.net_amount!=null?-e.net_amount:floor(e.gross_amount??e.price*q)+(e.commission||0);
+   const raw=rawOf(e,'庫存股數');
+   // 券商損益試算用未取整的成交金額＋手續費（持有成本欄顯示取整後的值）。
+   const exactCost=e.gross_amount!=null?e.gross_amount+(e.commission||0):cost;
+   list.push({e,qty:q,orig:q,cost,exactCost,commission:e.commission||0,tax:e.tax||0,type:raw?.['交易類型']||(e.trade_type==='融資'?'融資買入':'現股買入'),date:dateOf(e),order:order(e),note:raw?.['備註']||'',lend:raw?.['借券費']});
+  } else if(e.action==='賣'){
+   const raw=rawOf(e,'實現損益'),gross=e.gross_amount??e.price*q;
+   let cost,pnl,buyCommission,ann;
+   if(e.closed_lot){cost=e.cost_basis||0;pnl=e.realized_pnl??(e.net_amount??floor(gross)-(e.commission||0)-(e.tax||0))-cost;buyCommission=e.buy_commission||0;}
+   else{let need=q,heldDays=0;cost=0;buyCommission=0;
+    for(const lot of list){if(!need)break;if(!lot.qty)continue;const take=Math.min(need,lot.qty),share=take/lot.orig;const c=lot.cost*share;cost+=c;buyCommission+=lot.commission*share;heldDays+=c*(Date.parse(dateOf(e))-Date.parse(lot.date))/dayMs;lot.qty-=take;need-=take;}
+    if(need)warnings.push(`${e.id} 賣出股數超過庫存`);
+    cost=Math.round(cost);buyCommission=Math.round(buyCommission);
+    const net=e.net_amount??(floor(gross)-(e.commission||0)-(e.tax||0)-(e.other_fees||0));pnl=net-cost;
+    ann=annualized(cost?pnl/cost:NaN,cost?heldDays/cost:0);}
+   const ret=cost?pnl/cost:0,rawRatio=raw?.['*年化/報酬率'];
+   // 匯入的已實現紀錄：買進日期不在檔內，年化沿用券商原值；其餘依 FIFO 批次的成本加權持有天數計算。
+   const annText=rawRatio&&e.closed_lot&&csvNum(raw['實現損益'])===pnl&&csvNum(raw['投資成本'])===cost?rawRatio.split(' / ')[0]:(ann??'-');
+   realized.push({e,order:order(e),row:{'投資帳戶':account,'股票代碼':e.symbol,'股票名稱':nameOf(e),'交易類型':raw?.['交易類型']||(e.trade_type==='融資'?'融資賣出':'現買現賣'),'成交日期':dateOf(e),'成交股數':fmtInt(q),'成交價格':fmtFloat(e.price),'投資成本':fmtFloat(cost),'實現損益':fmtFloat(pnl),'*年化/報酬率':ratio(annText,ret),'買手續費':fmtFloat(buyCommission),'賣手續費':fmtFloat(e.commission||0),'証交稅':fmtFloat(e.tax||0),'備註':raw?.['備註']||'','借券費':raw?.['借券費']!=null&&raw['借券費']!==''?raw['借券費']:'0.0','利息':raw?.['利息']!=null&&raw['利息']!==''?raw['利息']:'0.0'}});
+  } else if(e.action==='現金股利'||e.action==='股票股利'){
+   const raw=rawOf(e,'配發現金'),stock=e.action==='股票股利'?(e.shares_change||0):0;
+   const cash=e.action==='現金股利'?(e.gross_dividend??e.cash_amount??0):0,other=(e.nhi_premium||0)+(e.remit_fee||0)+(e.other_fees||0);
+   dividends.push({row:{'投資帳戶':account,'股票代碼':e.symbol,'股票名稱':nameOf(e),'配發日期':dateOf(e),'配發股數':fmtInt(stock),'配發現金':fmtFloat(cash),'其他費用':fmtFloat(other),'備註':raw?.['備註']||''}});
+   if(stock>0)list.push({e,qty:stock,orig:stock,cost:0,exactCost:0,commission:0,tax:0,type:'配股',date:dateOf(e),order:order(e),note:'',lend:null});
+  } else if(['分割','減資','其他調整'].includes(e.action)&&(e.shares_change||e.split_ratio))warnings.push(`${e.id} ${e.action} 未反映在券商格式庫存批次`);
+ }
+ const inventory=[];
+ for(const list of lots.values())for(const lot of list){if(lot.qty<=0)continue;const e=lot.e,cost=Math.round(lot.cost*lot.qty/lot.orig),commission=Math.round(lot.commission*lot.qty/lot.orig),price=priceOf(prices,account,e.symbol);
+  let pnl=null,ratioText='',ret=null,ann=null;
+  if(price!=null){const mv=lot.qty*price;pnl=trunc(mv-estCommission(settings,account,mv)-estTax(settings,securityType(e),mv)-lot.exactCost*lot.qty/lot.orig);ret=cost?pnl/cost:0;ann=annualized(ret,(asofMs-Date.parse(lot.date))/dayMs);ratioText=ratio(ann,ret);}
+  inventory.push({date:lot.date,order:lot.order,lot:{symbol:e.symbol,id:e.id,date:lot.date,type:lot.type,qty:lot.qty,orig:lot.orig,price:lot.type==='配股'?0:e.price,cost,commission,price_now:price,pnl,ret,ann:ann==null||ann==='-'?null:Number(ann)/100,trade_type:e.trade_type||null,regular_plan:!!e.regular_plan},row:{'投資帳戶':account,'股票代碼':e.symbol,'股票名稱':nameOf(e),'交易類型':lot.type,'交易日期':lot.date,'庫存股數':fmtInt(lot.qty),'成交價格':fmtFloat(lot.type==='配股'?0:e.price),'持有成本':fmtFloat(cost),'現價':price==null?'':fmtFloat(price),'損益試算':pnl==null?'':fmtFloat(pnl),'*年化/報酬率':ratioText,'手續費':fmtFloat(commission),'証交稅':fmtFloat(lot.tax),'借券費':lot.lend!=null&&lot.lend!==''?lot.lend:'0.0','備註':lot.note}});}
+ inventory.sort((a,b)=>a.date.localeCompare(b.date)||a.order-b.order);
+ return {lots:inventory.map(x=>x.lot),inventory:inventory.map(x=>x.row),realized:realized.map(x=>x.row),dividends:dividends.map(x=>x.row),warnings};
+}
+function csvNum(s){if(s==null)return null;const n=Number(String(s).replace(/,/g,''));return Number.isFinite(n)?n:null;}
+function filename(type,account,asof){return `${type}-${account}帳戶-${asof}.csv`;}
+function contentDisposition(name){const ascii=name.replace(/[^\x20-\x7e]/g,'').replace(/["\\]/g,'')||'export.csv';return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;}
+function exportCSV(entries,type,opts){if(!TYPES.includes(type))throw Object.assign(Error('匯出類型無效'),{status:400});const r=build(entries,opts);return {csv:toCSV(type,r[type]),rows:r[type].length,filename:filename(type,opts.account,opts.asof),warnings:r.warnings};}
+module.exports={HEADERS,TYPES,build,toCSV,exportCSV,filename,contentDisposition,fmtFloat,fmtInt,annualized};
+
+});
+const core={};for(const m of ["journal","fees","ledger","vocab","schema","autofill","outcomes","patterns","csv","exclude","broker-export"])core[m]=require('./'+m);core.config=require('./config');g.LedgerCore=core;})(typeof globalThis!=='undefined'?globalThis:window);

@@ -224,7 +224,7 @@ function holdings(){
   app.innerHTML = `<section data-page="holdings"><h1 class="sr-only">庫存</h1>${summary}${negativeWarning()}
   ${missing.length ? empty('缺少價格，未計入市值與損益：' + missing.map(p => symText(p.symbol, p.name)).join('、')) : ''}
   <div class="hlist">${ps.map(cardOf).join('') || empty('尚無持股')}</div>
-  <div class="notes"><p>現價為最近一個交易日收盤價（證交所／櫃買中心公開資料），非即時報價；漲跌與今日損益＝最近收盤 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
+  <div class="notes"><p>現價取「盤中快照」（交易日 09:00–13:30 每 30 分鐘一份，證交所延遲報價）與「最近收盤價」（證交所／櫃買中心公開資料）中較新的一份，非即時報價；漲跌與今日損益＝現價 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
 }
 function realizedPage(){
   const rows = filtered(state.ledger.realized).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -251,19 +251,198 @@ function dividendsPage(){
 const TRADE_PAGES = ['history', 'new', 'analysis', 'reconcile', 'more'];
 function subnav(page) {
   const items = [['new', '＋ 記一筆'], ['history', '紀錄'], ['analysis', '分析'], ['reconcile', '對帳'], ['more', '更多']].filter(([k]) => !(k === 'new' && state.status?.readonly) && !(k === 'reconcile' && state.status?.static));
-  return `<div class="subnav" role="navigation" aria-label="交易">${items.map(([k, t]) => `<a href="#/${k}" ${k === page ? 'aria-current="page"' : ''}>${t}</a>`).join('')}</div>`;
+  return `<div class="subnav" role="navigation" aria-label="交易">${items.map(([k, t]) => `<a href="#/${k}" ${k === 'new' ? 'data-sheet' : ''} ${k === page ? 'aria-current="page"' : ''}>${t}</a>`).join('')}</div>`;
 }
 function realizedGroups(){const rows=filtered(state.ledger.realized);return ['年度','標的'].map(dim=>{const groups={};for(const r of rows){const k=dim==='年度'?r.date.slice(0,4):r.account+'|'+r.symbol;groups[k]=(groups[k]||0)+r.pnl;}return table([dim,'已實現損益'],Object.entries(groups).map(([k,v])=>[dim==='年度'?escape(k):`${sym(k.split('|')[1])} <small>${escape(k.split('|')[0])}</small>`,signed(v)]));}).join('');}
-async function stock(parts){
- const account=parts[2],symbol=parts[3];
- const s=await api(`/api/stock/${enc(account)}/${enc(symbol)}`);
- // 價格只抓第一筆事件前一週起、最多三年（每月一次 TWSE/TPEx 請求，太長會很慢）
- const today=now().slice(0,10),first=(s.events||[]).map(e=>e.datetime?.slice(0,10)).filter(Boolean).sort()[0]||today,floorDate=String(Number(today.slice(0,4))-3)+today.slice(4),from=new Date(Date.parse((first<floorDate?floorDate:first)+'T00:00:00Z')-7*86400000).toISOString().slice(0,10);
- const [closes,a]=await Promise.all([api(`/api/prices?symbol=${enc(symbol)}&from=${from}&to=${today}`),api('/api/analysis?account='+enc(state.account))]);
- if(state.account!=='all'&&account!==state.account){app.innerHTML='<section data-page="stock">'+empty('此標的不在目前帳戶，請切換頂部帳戶。')+'</section>';return;}
- const p=s.position;
- app.innerHTML=`<section data-page="stock"><h1>${sym(symbol,p?.name||s.events?.find(e=>e.name)?.name)}</h1><p>${escape(account)}</p>${p?card('部位',`<p>股數 ${money(p.Q)} · 成本 ${money(p.C)} · 均價 ${money(p.average)}</p><p>扣息後成本參考值 ${money(p.dividendAdjustedCost)}</p>`):empty('目前無持股')}<h2>價格與事件</h2>${chart(closes,p?.average,s.events)}<h2>股數／成本歷程</h2>${table(['日期','股數 Q','成本 C'],s.history.map(h=>[escape(h.datetime),money(h.Q),money(h.C)]))}<h2>事件時間軸</h2>${s.events.map(e=>entryCard(e)+table(['期間','漲跌'],[5,20,60].map(n=>{const r=a.outcomes.rows.find(r=>r.id===e.id)?.results[n];return [`${n} 交易日`,r?.status==='complete'?signed(r.return,true):'尚未到期／資料不足'];}))).join('')}</section>`;
+// ---------- 個股主頁（仿券商 App：紅色頂列、摘要列、每筆買進一張卡）與詳細資訊頁 ----------
+// 庫存批次用先進先出（FIFO）扣減賣出股數，與券商「庫存明細」一致；摘要列的持有成本／損益用帳本的移動平均成本。
+const ICON = {
+  back: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  home: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5L12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="currentColor"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-6M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  share: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7.5 7.5L12 3l4.5 4.5M8 10H5v11h14V10h-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12.5l5 5 10-11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'};
+// *年化/報酬率：「年化 / 報酬率%」，年化算不出來（持有不到 1 天、虧損超過 50% 年化）顯示「-」
+const annRet = (ann, ret) => ret == null ? '<span class="na">—</span>' : `<span class="${tone(ret)}">${ann == null ? '-' : (ann * 100).toFixed(2)} / ${(ret * 100).toFixed(2)}%</span>`;
+function stockBar(title, {back = '#/holdings', actions = ''} = {}) {
+  return `<div class="sbar"><a class="sbtn" href="${escape(back)}" data-back aria-label="返回">${ICON.back}</a><a class="sbtn" href="#/holdings" aria-label="首頁">${ICON.home}</a><h1 class="stitle">${escape(title)}</h1>${actions}</div>`;
 }
+// 返回：詳細資訊 → 個股主頁；個股主頁 → 進來之前的列表頁（庫存、已實現…），沒有就回庫存。
+let lastListHash = '#/holdings'; const trackList = () => { if (!/^#\/stock\//.test(location.hash)) lastListHash = location.hash || '#/holdings'; }; window.addEventListener('hashchange', trackList); trackList();
+function bindBack(target) { const b = app.querySelector('[data-back]'); if (b) b.onclick = e => { e.preventDefault(); location.hash = target === 'list' ? lastListHash : target; }; }
+function quoteNote(q) {
+  if (!q) return '目前沒有現價';
+  const d = String(q.date || '').replaceAll('-', '/');
+  return q.intraday ? `現價 ${priceFmt(q.close)}・${q.final ? '今日收盤快照' : '盤中快照'} ${escape(d)} ${escape(q.time || '')}（延遲報價）` : `現價 ${priceFmt(q.close)}・收盤價 ${escape(d)}`;
+}
+async function stock(parts) {
+  const account = parts[2], symbol = parts[3];
+  if (parts[4] === 'detail') return stockDetail(account, symbol);
+  if (state.account !== 'all' && account !== state.account) { app.innerHTML = '<section data-page="stock">' + empty('此標的不在目前帳戶，請切換頂部帳戶。') + '</section>'; return; }
+  const s = await api(`/api/stock/${enc(account)}/${enc(symbol)}`), p = s.position, name = symText(symbol, p?.name || s.events?.find(e => e.name)?.name);
+  const ro = !!state.status?.readonly;
+  const actions = `<div class="sacts" role="group" aria-label="操作">${ro ? '' : `<button type="button" class="sact" data-act="edit" aria-label="編輯">${ICON.edit}</button>`}<button type="button" class="sact" data-act="share" aria-label="分享">${ICON.share}</button>${ro ? '' : `<button type="button" class="sact" data-act="add" aria-label="新增">${ICON.plus}</button>`}</div>`;
+  const lots = (s.lots || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const lotCard = l => `<div class="lot"><span class="ll">損益試算</span><span class="ll">*年化/報酬率</span><span class="lv ${tone(l.pnl)}">${l.pnl == null ? '<span class="na">—</span>' : int(l.pnl)}</span><span class="lv">${annRet(l.ann, l.ret)}</span>
+   <span class="ll">庫存股數</span><span class="ll">持有成本</span><span class="lv">${int(l.qty)}${l.qty !== l.orig ? `<small>／原 ${int(l.orig)}</small>` : ''}</span><span class="lv">${int(l.cost)}</span>
+   <span class="ll">成交價格</span><span class="ll">成交日期</span><span class="lv">${priceFmt(l.price)}</span><span class="lv">${escape(l.date)}</span>
+   <span class="ll">交易類型</span><span class="ll">手續費</span><span class="lv">${escape(l.type)}</span><span class="lv">${int(l.commission)}</span></div>`;
+  const lotQ = lots.reduce((n, l) => n + l.qty, 0);
+  app.innerHTML = `<section data-page="stock" class="stockpage">${stockBar(name, {actions})}
+   ${p && p.Q > 0 ? `<div class="sband"><div><span>持有成本</span><b>${int(p.C)}</b></div><div><span>庫存損益</span><b class="${tone(p.unrealized)}">${p.unrealized == null ? '—' : int(p.unrealized)}</b></div><div><span>*年化/報酬率</span><b>${annRet(p.annualized, p.returnRate)}</b></div></div>` : '<div class="sband single"><div><span>目前無持股</span></div></div>'}
+   <div class="sline"><span class="muted">${quoteNote(s.quote)}${state.account === 'all' ? `・${escape(account)}` : ''}</span><a class="slink" href="#/stock/${enc(account)}/${enc(symbol)}/detail">詳細資訊 ›</a></div>
+   ${s.lots == null ? empty('這個版本的伺服器沒有提供庫存批次，請到「詳細資訊」查看。') : lots.length ? `<div class="lots">${lots.map(lotCard).join('')}</div>` : empty('沒有未賣出的買進批次')}
+   ${p && lots.length && lotQ !== p.Q ? `<p class="notes">批次股數合計 ${int(lotQ)} 股，帳本為 ${int(p.Q)} 股（分割、減資或手動調整未反映在批次上），以帳本為準。</p>` : ''}
+   <div class="notes"><p>每張卡片是一筆尚未賣完的買進（或配股）。賣出時依先進先出（FIFO）從最早的批次扣股數，與券商庫存明細相同；部分賣出的批次顯示剩下的股數（括號內為原始股數），持有成本與手續費按剩下的比例計算。</p><p>上方「持有成本」「庫存損益」用帳本的移動平均成本，和各批次加總可能差幾元。損益試算已扣預估賣出手續費與證交稅。</p></div></section>`;
+  bindBack('list');
+  app.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
+    const act = b.dataset.act;
+    if (act === 'add') openTradeSheet({account, symbol, name, side: '買'});
+    else if (act === 'share') shareStock(name, p, s.quote);
+    else if (act === 'edit') editPicker(s.events || [], name);
+  });
+}
+// 分享：只分享自己選的摘要文字（手機叫出系統分享選單；不支援就複製到剪貼簿）
+async function shareStock(name, p, q) {
+  const text = p && p.Q > 0 ? `${name}\n持有 ${int(p.Q)} 股，持有成本 ${int(p.C)}\n庫存損益 ${p.unrealized == null ? '—' : int(p.unrealized)}（報酬率 ${p.returnRate == null ? '—' : (p.returnRate * 100).toFixed(2) + '%'}）\n${quoteNote(q).replace(/<[^>]+>/g, '')}` : `${name}\n目前無持股`;
+  try { if (navigator.share) { await navigator.share({title: name, text}); return; } await navigator.clipboard.writeText(text); toast('已複製摘要'); } catch (e) { if (e?.name !== 'AbortError') toast('無法分享：' + e.message); }
+}
+// 編輯：列出這檔的交易紀錄，選一筆進入更正（追加 corrects 紀錄，不改舊行）
+function editPicker(events, name) {
+  const rows = events.filter(e => e.action !== '檢討').slice().sort((a, b) => String(b.datetime).localeCompare(String(a.datetime)));
+  const body = rows.length ? `<div class="pick-list">${rows.map(e => `<a class="pick" href="#/new?amend=${enc(e.id)}"><b>${escape(e.datetime?.slice(0, 10))}</b><span>${escape(e.action)}${e.quantity != null ? ` ${int(e.quantity)} ${escape(e.unit || '股')}` : ''}${e.price != null ? ` @ ${priceFmt(e.price)}` : ''}</span><span class="muted">更正 ›</span></a>`).join('')}</div>` : empty('沒有可更正的紀錄');
+  const s = openSheet({title: '選擇要更正的紀錄', body: `<p class="muted sheet-pad">${escape(name)}：更正會追加一筆新紀錄取代舊的，原始紀錄保留。</p>${body}`, ok: false});
+  s.querySelectorAll('.pick').forEach(a => a.addEventListener('click', () => closeSheet()));
+}
+async function stockDetail(account, symbol) {
+  const s = await api(`/api/stock/${enc(account)}/${enc(symbol)}`), p = s.position, name = symText(symbol, p?.name || s.events?.find(e => e.name)?.name);
+  const today = now().slice(0, 10), first = (s.events || []).map(e => e.datetime?.slice(0, 10)).filter(Boolean).sort()[0] || today, floorDate = String(Number(today.slice(0, 4)) - 3) + today.slice(4), from = new Date(Date.parse((first < floorDate ? floorDate : first) + 'T00:00:00Z') - 7 * 86400000).toISOString().slice(0, 10);
+  const [closes, a] = await Promise.all([api(`/api/prices?symbol=${enc(symbol)}&from=${from}&to=${today}`), api('/api/analysis?account=' + enc(state.account))]);
+  const realized = (state.ledger.realized || []).filter(r => r.account === account && r.symbol === symbol).sort((x, y) => String(y.date).localeCompare(String(x.date)));
+  const divs = (state.entries || []).filter(e => e.account === account && e.symbol === symbol && e.executed === true && ['現金股利', '股票股利'].includes(e.action)).sort((x, y) => String(y.datetime).localeCompare(String(x.datetime)));
+  const divAmt = e => e.action === '現金股利' ? (e.cash_amount ?? ((e.gross_dividend || 0) - (e.nhi_premium || 0) - (e.remit_fee || 0))) : null;
+  const trades = (s.events || []).filter(e => ['買', '賣'].includes(e.action) && e.executed === true);
+  const realizedSum = realized.reduce((n, r) => n + r.pnl, 0), divSum = divs.reduce((n, e) => n + (divAmt(e) || 0), 0);
+  const stat = (k, v) => `<div><span>${escape(k)}</span><b>${v}</b></div>`;
+  app.innerHTML = `<section data-page="stock" class="stockpage detail">${stockBar(name + '・詳細資訊', {back: `#/stock/${enc(account)}/${enc(symbol)}`})}
+   <div class="dbody">
+   <h2>統計</h2><div class="stats">${stat('庫存股數', p ? int(p.Q) : '—')}${stat('平均成本', p?.Q ? priceFmt(p.average) : '—')}${stat('持有成本', p ? int(p.C) : '—')}${stat('市值', p?.marketValue == null ? '—' : int(p.marketValue))}${stat('庫存損益', p?.unrealized == null ? '—' : sInt(p.unrealized))}${stat('*年化/報酬率', p ? annRet(p.annualized, p.returnRate) : '—')}${stat('已實現損益', sInt(realizedSum))}${stat('累計現金股利', int(divSum))}${stat('扣息後成本', p?.dividendAdjustedCost == null ? '—' : priceFmt(p.dividendAdjustedCost))}${stat('買賣次數', `${int(trades.filter(e => e.action === '買').length)} 買・${int(trades.filter(e => e.action === '賣').length)} 賣`)}</div>
+   <p class="muted">${quoteNote(s.quote)}・${escape(account)}</p>
+   <h2>價格走勢</h2>${chart(closes, p?.average, s.events)}
+   <h2>已實現損益</h2>${realized.length ? table(['日期', '賣出淨收', '成本', '損益'], realized.map(r => [escape(r.date), int(r.net), int(r.cost), sInt(r.pnl)])) : empty('尚無已實現紀錄')}
+   <h2>股利</h2>${divs.length ? table(['日期', '類型', '每股', '金額／股數'], divs.map(e => [escape(e.datetime.slice(0, 10)), escape(e.action), e.dividend_per_share == null ? '—' : priceFmt(e.dividend_per_share), e.action === '現金股利' ? int(divAmt(e)) : '+' + int(e.shares_change) + ' 股'])) : empty('尚未記錄股利')}
+   <h2>股數／成本歷程</h2>${table(['日期', '股數', '成本'], s.history.map(h => [escape(h.datetime.slice(0, 16).replace('T', ' ')), money(h.Q), money(h.C)]))}
+   <h2>交易紀錄與理由</h2>${s.events.slice().reverse().map(e => entryCard(e) + table(['期間', '漲跌'], [5, 20, 60].map(n => { const r = a.outcomes.rows.find(r => r.id === e.id)?.results[n]; return [`${n} 交易日`, r?.status === 'complete' ? signed(r.return, true) : '尚未到期／資料不足']; }))).join('') || empty('沒有紀錄')}
+   </div></section>`;
+  bindBack(`#/stock/${enc(account)}/${enc(symbol)}`);
+}
+// ---------- 底部彈出視窗（新增交易、選紀錄）----------
+function closeSheet() { const o = document.querySelector('.sheet-overlay'); if (!o) return; o.classList.remove('open'); document.body.classList.remove('sheet-open'); setTimeout(() => o.remove(), 200); }
+function openSheet({title, body, ok = true, onOk}) {
+  closeSheet(); document.querySelector('.sheet-overlay')?.remove();
+  const o = document.createElement('div'); o.className = 'sheet-overlay';
+  o.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${escape(title)}"><div class="sheet-head"><button type="button" class="sbtn" data-x aria-label="取消">${ICON.close}</button><h2>${escape(title)}</h2>${ok ? `<button type="button" class="sbtn" data-ok aria-label="儲存">${ICON.check}</button>` : '<span class="sbtn-space"></span>'}</div><div class="sheet-body">${body}</div></div>`;
+  document.body.append(o); document.body.classList.add('sheet-open');
+  requestAnimationFrame(() => o.classList.add('open'));
+  o.addEventListener('click', e => { if (e.target === o) closeSheet(); });
+  o.querySelector('[data-x]').onclick = closeSheet;
+  if (ok && onOk) o.querySelector('[data-ok]').onclick = onOk;
+  return o;
+}
+function toast(msg) { let t = document.querySelector('.toast'); if (!t) { t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); document.body.append(t); } t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2600); }
+// ---------- 新增交易（買進／賣出）----------
+// 交易類型：現貨（整張記「現股」、零股記「零股」）、融資（記 trade_type 融資；帳務上與現股相同：成本＝成交金額＋手續費，
+// 不計融資自備款、利息與融資金額）、融券（放空，帳本還不支援，暫不開放儲存）。
+function openTradeSheet(pre = {}) {
+  if (state.status?.readonly) return;
+  const accounts = [...new Set(['ETF', '富邦', ...Object.keys(state.ledger?.accounts || {})])];
+  const acct0 = pre.account || (state.account !== 'all' ? state.account : accounts[0]);
+  const today = now().slice(0, 10);
+  const seg = (name, opts, val) => `<div class="seg" role="radiogroup" data-seg="${name}">${opts.map(([v, t]) => `<button type="button" role="radio" data-v="${escape(v)}" aria-checked="${v === val}">${escape(t)}</button>`).join('')}</div>`;
+  const o = openSheet({title: '新增', body: `<form class="trade" novalidate autocomplete="off">
+    <label class="tl">投資帳戶<select name="account" class="pill-select">${accounts.map(a => `<option ${a === acct0 ? 'selected' : ''}>${escape(a)}</option>`).join('')}</select></label>
+    <label class="tl">股票代號（上市櫃、興櫃）</label><div class="symrow"><input name="symbol" inputmode="text" autocapitalize="characters" value="${escape(pre.symbol || '')}" aria-label="股票代號"><span class="symname" id="sym-name">${escape(pre.name || '')}</span></div>
+    <span class="tl">交易類型</span>${seg('kind', [['現貨', '現貨'], ['融資', '融資'], ['融券', '融券']], '現貨')}
+    <span class="tl">買進賣出</span>${seg('side', [['買', '買進'], ['賣', '賣出']], pre.side || '買')}
+    <div class="trow3"><label class="tl">成交日期<input name="date" type="date" value="${today}" max="${today}"></label><label class="tl">成交股數<input name="shares" type="number" inputmode="numeric" min="1" step="1"></label><div class="inv"><button type="button" class="linkbtn" id="inv-pick">庫存選擇</button><div class="stepper"><button type="button" data-step="-1" aria-label="減少 1 股">−</button><button type="button" data-step="1" aria-label="增加 1 股">＋</button></div></div></div>
+    <div class="trow3"><label class="tl">成交價格<input name="price" type="number" inputmode="decimal" step="any" min="0"></label><label class="tl">手續費<input name="commission" type="number" inputmode="numeric" step="1" min="0"></label><label class="tl right">淨收付<input name="net" readonly tabindex="-1" value="0"></label></div>
+    <label class="tl">備註<input name="note"></label>
+    <p class="muted small" id="fee-note">手續費依帳戶費率自動試算（可改）；賣出另扣證交稅。</p>
+    <p class="form-err" id="trade-err" role="alert"></p>
+    <p class="sheet-more"><a href="#/new">股利、入出金等其他紀錄 ›</a></p></form>`, onOk: () => save()});
+  const f = o.querySelector('form'), el = n => f.elements[n], err = o.querySelector('#trade-err'), nameEl = o.querySelector('#sym-name');
+  let feeManual = false, preview = null, sec = {name: pre.name || '', market: null, security_type: null}, seq = 0, timer = 0;
+  const segVal = n => o.querySelector(`[data-seg="${n}"] [aria-checked="true"]`)?.dataset.v;
+  o.querySelectorAll('.seg button').forEach(b => b.onclick = () => { b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked', String(x === b))); recalc(); });
+  o.querySelector('.sheet-more a').onclick = () => closeSheet();
+  const held = () => (state.ledger?.positions || []).filter(p => p.account === el('account').value && p.Q > 0);
+  const lookup = async () => {
+    const my = ++seq, code = el('symbol').value.trim().toUpperCase();
+    if (!/^[0-9A-Z]{4,6}$/.test(code)) { nameEl.textContent = ''; sec = {name: '', market: null, security_type: null}; return; }
+    const local = (state.ledger?.positions || []).find(p => p.symbol === code)?.name || nameOf(code);
+    if (local) nameEl.textContent = local;
+    try { const r = await api('/api/security?symbol=' + enc(code)); if (my !== seq) return; sec = {name: r.name || local || '', market: r.market, security_type: r.security_type}; nameEl.textContent = sec.name || '查無名稱'; } catch { if (my === seq && !local) nameEl.textContent = '查無名稱'; }
+  };
+  el('symbol').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { lookup(); recalc(); }, 250); });
+  if (pre.symbol) lookup();
+  o.querySelector('#inv-pick').onclick = () => {
+    const list = held();
+    const box = document.createElement('div'); box.className = 'inv-list';
+    box.innerHTML = list.length ? list.map(p => `<button type="button" data-sym="${escape(p.symbol)}"><span>${escape(symText(p.symbol, p.name))}</span><small>${int(p.Q)} 股</small></button>`).join('') : '<p class="muted">這個帳戶目前沒有庫存</p>';
+    o.querySelector('.inv-list')?.remove(); o.querySelector('.trow3').after(box);
+    box.querySelectorAll('[data-sym]').forEach(b => b.onclick = () => { const p = list.find(x => x.symbol === b.dataset.sym); el('symbol').value = p.symbol; nameEl.textContent = symText(p.symbol, p.name); if (segVal('side') === '賣') el('shares').value = p.Q; box.remove(); lookup(); recalc(); });
+  };
+  o.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { el('shares').value = Math.max(0, (Number(el('shares').value) || 0) + Number(b.dataset.step)) || ''; recalc(); });
+  el('commission').addEventListener('input', () => { feeManual = el('commission').value !== ''; recalc(true); });
+  el('account').addEventListener('change', () => recalc());
+  ['shares', 'price', 'date'].forEach(n => el(n).addEventListener('input', () => recalc()));
+  const draft = () => {
+    const side = segVal('side'), kind = segVal('kind'), shares = Number(el('shares').value), price = Number(el('price').value), date = el('date').value;
+    const t = now(); const time = date === t.slice(0, 10) ? t.slice(11, 16) : '13:30';
+    return {side, kind, shares, price, date, v: {action: side, account: el('account').value, datetime: `${date}T${time}:00+08:00`, symbol: el('symbol').value.trim().toUpperCase(), name: (nameEl.textContent && nameEl.textContent !== '查無名稱') ? nameEl.textContent : null,
+      price, quantity: shares, unit: '股', trade_type: kind === '融資' ? '融資' : shares % 1000 === 0 ? '現股' : '零股', executed: true, regular_plan: false, tags: [], schema_version: 2, currency: 'TWD', source: '網站', market: sec.market || null, security_type: sec.security_type || null, ex_date: null, note: el('note').value.trim()}};
+  };
+  let rseq = 0;
+  async function recalc(fromFee = false) {
+    const d = draft(), my = ++rseq; err.textContent = '';
+    if (!(d.shares > 0 && d.price > 0)) { el('net').value = '0'; if (!feeManual) el('commission').value = ''; preview = null; return; }
+    try {
+      const r = await api('/api/preview-fees', d.v); if (my !== rseq) return; preview = r;
+      if (!feeManual) el('commission').value = r.commission;
+      const fee = Number(el('commission').value) || 0, gross = Math.floor(r.gross);
+      const net = d.side === '賣' ? gross - fee - r.tax : -(gross + fee);
+      el('net').value = net.toLocaleString('zh-TW');
+      o.querySelector('#fee-note').textContent = `${d.side === '賣' ? `證交稅 ${int(r.tax)} 元；` : ''}手續費${feeManual ? '（手動）' : r.model === 'statement_full_with_rebate' ? `：全額 ${int(r.charged)}、折讓 ${int(r.fee_rebate)}，實付 ${int(r.commission)}` : ' 依帳戶費率試算'}。淨收付＝${d.side === '賣' ? '成交金額 − 手續費 − 證交稅' : '−（成交金額＋手續費）'}。`;
+    } catch (e) { if (my === rseq) err.textContent = e.message; }
+  }
+  let saving = false;
+  async function save() {
+    if (saving) return; const d = draft(), problems = [];
+    if (!d.v.account) problems.push('請選擇投資帳戶');
+    if (!/^[0-9A-Z]{4,6}$/.test(d.v.symbol)) problems.push('股票代號格式不對');
+    if (d.kind === '融券') problems.push('融券（放空）帳本還不支援計算，暫時不能儲存');
+    if (!/^\d{4}-\d\d-\d\d$/.test(d.date) || d.date > today) problems.push('成交日期不能是未來');
+    if (!(Number.isInteger(d.shares) && d.shares > 0)) problems.push('成交股數要是正整數');
+    if (!(d.price > 0)) problems.push('成交價格要大於 0');
+    const fee = el('commission').value === '' ? null : Number(el('commission').value);
+    if (fee != null && !(Number.isInteger(fee) && fee >= 0)) problems.push('手續費要是 0 以上的整數');
+    if (d.side === '賣' && d.kind !== '融券') { const p = held().find(x => x.symbol === d.v.symbol); if (!p || p.Q < d.shares) problems.push(`賣出股數超過庫存（目前 ${int(p?.Q || 0)} 股）`); }
+    if (problems.length) { err.textContent = problems.join('；'); return; }
+    await recalc(); if (!preview) { err.textContent = err.textContent || '無法試算費用，請稍後再試'; return; }
+    const commission = fee ?? preview.commission, tax = d.side === '賣' ? preview.tax : 0, gross = Math.floor(preview.gross);
+    const v = {...d.v, commission, tax, other_fees: null, net_amount: d.side === '賣' ? gross - commission - tax : -(gross + commission), commission_estimated: !feeManual, tax_estimated: true};
+    if (!feeManual && preview.fee_rebate != null) v.fee_rebate = preview.fee_rebate; else if (feeManual) v.fee_rebate = null;
+    saving = true; const ok = o.querySelector('[data-ok]'); ok.disabled = true;
+    try { await api('/api/entries', v); closeSheet(); toast(`已新增：${d.side === '賣' ? '賣出' : '買進'} ${v.name || v.symbol} ${int(d.shares)} 股`); await load(); }
+    catch (e) { err.textContent = e.message; ok.disabled = false; saving = false; }
+  }
+  if (pre.symbol) recalc();
+  setTimeout(() => el(pre.symbol ? 'shares' : 'symbol').focus({preventScroll: true}), 250);
+  return o;
+}
+document.addEventListener('click', e => { const a = e.target.closest?.('a[href="#/new"][data-sheet]'); if (!a || state.status?.readonly) return; e.preventDefault(); openTradeSheet({}); });
 function chart(rows,average,events){
  if(!rows.length)return empty('目前沒有價格資料，可至更多頁回補價格。');
  const values=rows.map(r=>r.close).filter(Number.isFinite);if(!values.length)return empty('目前沒有可用價格');
@@ -373,7 +552,7 @@ function applyMode(){const s=state.status||{};if(!s.remote&&!s.readonly)return;i
 let renderVersion=0;
 async function render(){
  const version=++renderVersion;document.body.removeAttribute('data-ready');
- const hash=location.hash||'#/holdings',[path,search='']=hash.slice(1).split('?'),parts=path.split('/').map(decodeURIComponent);let page=parts[1]||'holdings';
+ const hash=location.hash||'#/holdings',[path,search='']=hash.slice(1).split('?'),parts=path.split('/').map(decodeURIComponent);let page=parts[1]||'holdings';document.body.dataset.page=page;
  if(state.status?.readonly&&page==='new')page='history'; // 遠端唯讀：不提供記一筆／更正
  // 底部分頁：交易（含記一筆／紀錄／分析／對帳／更多）、庫存（含個股頁）、實現、股利；帳戶總覽在頂部。
  const tab=page==='more'?'more':TRADE_PAGES.includes(page)?'history':page==='stock'?'holdings':page;

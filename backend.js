@@ -6,10 +6,15 @@ const FILES={settings:'/d/settings.json',schema:'/d/schema.json',template:'/d/te
 const conf={settingsFile:FILES.settings,schemaFile:FILES.schema,templateFile:FILES.template,vocabFile:FILES.vocab};
 const fail=(m,s=400)=>Object.assign(new Error(m),{status:s});
 // ---------- 收盤價（GitHub Action 產生的公開 JSON：只有全市場收盤價，沒有任何持股資料） ----------
-function createPriceSource(base,fetchImpl=g.fetch?.bind(g)){
- let latestP=null;const months=new Map();
+// 盤中快照（intraday 分支的 quotes.json，由「盤中快照」Action 每 30 分鐘寫入）與收盤價（latest.json），取較新的一份。
+// 盤中快照只在「日期比最新收盤日新」時採用；官方收盤價出來後（同一天）改用收盤價。
+function createPriceSource(base,fetchImpl=g.fetch?.bind(g),{intraday=null}={}){
+ let latestP=null,snapP=null,calP=null,fetchedAt=null;const months=new Map();
  const get=async url=>{try{const r=await fetchImpl(url,{cache:'no-cache'});if(!r.ok)return null;return await r.json();}catch{return null;}};
- const latest=()=>latestP||(latestP=get(base+'latest.json'));
+ const latest=()=>latestP||(latestP=get(base+'latest.json').then(v=>{fetchedAt=new Date();return v;}));
+ const snapshot=()=>!intraday?Promise.resolve(null):snapP||(snapP=get(intraday+'quotes.json?t='+Date.now()).then(v=>v&&/^\d{4}-\d\d-\d\d$/.test(v.date||'')&&v.c?v:null));
+ const calendar=()=>!intraday?Promise.resolve(null):calP||(calP=get(intraday+'calendar.json'));
+ let namesP=null;const names=()=>!intraday?Promise.resolve(null):namesP||(namesP=get(intraday+'names.json'));
  let indexP=null;const index=()=>indexP||(indexP=get(base+'history/index.json'));
  // history/index.json 列出有哪些月份，避免對不存在的月份發出請求（沒有 index 時才逐月嘗試）
  const month=async ym=>{const idx=await index();if(idx&&Array.isArray(idx.months)&&!idx.months.includes(ym))return null;if(!months.has(ym))months.set(ym,get(base+'history/'+ym+'.json'));return months.get(ym);};
@@ -17,9 +22,30 @@ function createPriceSource(base,fetchImpl=g.fetch?.bind(g)){
   const out=[];let y=+from.slice(0,4),m=+from.slice(5,7);const ey=+to.slice(0,4),em=+to.slice(5,7);
   while(y<ey||(y===ey&&m<=em)){const h=await month(`${y}-${String(m).padStart(2,'0')}`);const col=h?.c?.[symbol];if(col)h.d.forEach((d,i)=>{if(col[i]!=null&&d>=from&&d<=to)out.push({date:d,close:col[i]});});m++;if(m>12){m=1;y++;}}
   return out;}
- async function quote(symbol){const l=await latest();const v=l?.c?.[symbol];if(!v||v[0]==null)return null;return {close:v[0],date:l.date,prevClose:v[1]??null,prevDate:v[1]!=null?l.prevDate:null,source:v[2]==='O'?'TPEX':'TWSE'};}
- return {latest,getCloses,quote,status:async()=>{const l=await latest();return {source:'GitHub Action 每日收盤價（證交所／櫃買中心公開資料）',date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l};}};
+ const useSnap=(l,s)=>!!s&&(!l||s.date>(l.date||''));
+ async function quote(symbol){const [l,s]=await Promise.all([latest(),snapshot()]);
+  if(useSnap(l,s)){const v=s.c[symbol];if(v&&v[0]!=null){const lv=l?.c?.[symbol];return {close:v[0],date:s.date,time:s.time||null,prevClose:v[1]??lv?.[0]??null,prevDate:l?.date||null,source:s.final?'收盤快照':'盤中快照 '+(s.time||''),market:v[2]==='O'?'TPEX':'TWSE',intraday:true,final:!!s.final};}}
+  const v=l?.c?.[symbol];if(!v||v[0]==null)return null;return {close:v[0],date:l.date,prevClose:v[1]??null,prevDate:v[1]!=null?l.prevDate:null,source:v[2]==='O'?'TPEX':'TWSE'};}
+ // 立即更新：丟掉快取重新讀（盤中快照＋收盤價）；不會讓伺服器端多抓一次。
+ function refresh(){latestP=null;snapP=null;indexP=null;months.clear();}
+ async function status(){const [l,s]=await Promise.all([latest(),snapshot()]);const snap=useSnap(l,s);
+  return {source:'GitHub Action 每日收盤價（證交所／櫃買中心公開資料）',date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l,fetchedAt:fetchedAt?fetchedAt.toISOString():null,
+   active:snap?{kind:'intraday',date:s.date,time:s.time||null,final:!!s.final,at:s.at||null}:l?{kind:'close',date:l.date}:null,
+   intraday:s?{date:s.date,time:s.time||null,final:!!s.final,at:s.at||null,count:Object.keys(s.c).length}:null};}
+ return {latest,getCloses,quote,status,refresh,calendar,snapshot,names};
 }
+// ---------- 台股交易時段（台北時間 09:00–13:30，週一到週五，排除休市日）----------
+function taipeiParts(d=new Date()){const t=new Date(d.getTime()+8*3600e3);const p=n=>String(n).padStart(2,'0');return {date:`${t.getUTCFullYear()}-${p(t.getUTCMonth()+1)}-${p(t.getUTCDate())}`,dow:t.getUTCDay(),min:t.getUTCHours()*60+t.getUTCMinutes(),hm:`${p(t.getUTCHours())}:${p(t.getUTCMinutes())}`};}
+const OPEN=9*60,CLOSE=13*60+30;
+function isTradingDay(date,dow,closed=[]){return dow>=1&&dow<=5&&!(closed||[]).includes(date);}
+// 自動更新的時間點（台北時間，分鐘）：Action 排程在 :00／:30 開跑、約 1–5 分鐘寫好檔案，所以網頁在 +5 分鐘讀；
+// 13:30 那一次要等收盤集合競價撮合完成（Action 等到 13:31 之後才抓），網頁在 13:40 讀這份收盤快照。
+const REFRESH_MODES={'30':'盤中每 30 分鐘','60':'盤中每 1 小時','close':'只在收盤後更新一次（13:30 收盤快照）','off':'不自動更新（只用「立即更新」）'};
+function refreshSlots(mode){const s=[];if(mode==='30')for(let m=OPEN;m<CLOSE;m+=30)s.push(m+5);else if(mode==='60')for(let m=OPEN;m<CLOSE;m+=60)s.push(m+5);if(mode in REFRESH_MODES&&mode!=='off')s.push(CLOSE+10);return s;}
+// 回傳現在該觸發的時間點（分鐘）或 null。done：已觸發過的 key 集合（`日期 分鐘`）。每個時間點只在 20 分鐘內有效，避免晚開網頁時補跑舊的。
+function dueSlot(mode,now,closed,done){const t=taipeiParts(now);if(!isTradingDay(t.date,t.dow,closed))return null;
+ for(const m of refreshSlots(mode).slice().reverse()){if(t.min>=m&&t.min<m+20){const k=t.date+' '+m;return done&&done.has(k)?null:{key:k,min:m};}}return null;}
+function closedDates(cal){if(!cal)return [];return Object.values(cal.closed||{}).flat().filter(x=>/^\d{4}-\d\d-\d\d$/.test(x));}
 // ---------- 收件匣合併（Owen 等外部寫入者）----------
 // 外部寫入者只追加到自己的收件匣檔（例：inbox-owen.jsonl），網站載入時依 id 冪等合併進帳本：
 // 帳本已有同 id 且內容相同 → 略過；同 id 內容不同 → 衝突（不合併、列出來）；import_key 已存在 → 視為重複匯入略過；
@@ -68,9 +94,9 @@ function createBackend({store,prices,now=()=>new Date()}){
   if(p==='/api/status'){const vocab=s.d.vocab||core.vocab.defaults;return {static:true,excluded:[...ex.values()],names:nameMap(loaded.entries),markets:marketMap(loaded.entries),mode:store.label,readonly:!!store.readonly,remote:false,storage:{enabled:false,provider:store.kind},journal:store.fileName||'journal.jsonl',count:loaded.entries.length,errors:loaded.errors,warnings:[...r.warnings,...(s.d.vocab?[]:['vocab.json 不存在，使用內建詞彙'])],aiMode:'停用',prices:await prices.status(),writable:!store.readonly,vocab,settings,actions:core.config.json(FILES.schema).properties.action.enum,disclaimer:'僅供記帳與回顧，不構成投資建議'};}
   if(p==='/api/journal')return url.searchParams.get('view')==='raw'?loaded:{...r,effective:ex.size?entries.map(e=>core.exclude.isExcluded(e,ex)?{...e,_excluded:true}:e):entries,errors:loaded.errors};
   if(p==='/api/ledger'){const result=await ledger(s),account=url.searchParams.get('account');if(account&&account!=='all')return {...result,positions:result.positions.filter(e=>e.account===account),summary:result.accounts[account]||null};return {...result,summary:result.all};}
-  const st=p.match(/^\/api\/stock\/([^/]+)\/([^/]+)$/);if(st){const l=await ledger(s);return {position:l.positions.find(e=>e.account===st[1]&&e.symbol===st[2])||null,history:l.history.filter(e=>e.account===st[1]&&e.symbol===st[2]),events:entries.filter(e=>e.account===st[1]&&e.symbol===st[2])};}
+  const st=p.match(/^\/api\/stock\/([^/]+)\/([^/]+)$/);if(st){const l=await ledger(s),pm=await priceMap(s),asof=core.config.nowISO().slice(0,10).replaceAll('-','');let lots=null;try{lots=core['broker-export'].build(countedRaw,{account:st[1],settings,prices:pm,asof,names:nameMap(loaded.entries)}).lots.filter(x=>x.symbol===st[2]);}catch{}return {lots,quote:pm[st[2]]||null,position:l.positions.find(e=>e.account===st[1]&&e.symbol===st[2])||null,history:l.history.filter(e=>e.account===st[1]&&e.symbol===st[2]),events:entries.filter(e=>e.account===st[1]&&e.symbol===st[2])};}
   if(p==='/api/analysis'){const a=url.searchParams.get('account'),sel=counted.filter(e=>!a||a==='all'||e.account===a),vocab=s.d.vocab||core.vocab.defaults;const outcomes=await core.outcomes.evaluate(sel,prices,vocab),patterns=core.patterns.analyze(sel,outcomes,vocab),checks=await core.patterns.consistency(sel,prices);return {outcomes,patterns,consistency:checks};}
-  if(p==='/api/security'){const symbol=core.autofill.normalizeSymbol(url.searchParams.get('symbol')||'');if(!core.autofill.isCompleteSymbol(symbol))throw fail('代號格式無效');const n=nameMap(loaded.entries)[symbol]||null,m=marketMap(loaded.entries)[symbol]||null;const q=await prices.quote(symbol);return {symbol,name:n,market:m||(q?(q.source==='TPEX'?'上櫃':'上市'):null),security_type:core.autofill.inferSecurityType(symbol),found:!!n};}
+  if(p==='/api/security'){const symbol=core.autofill.normalizeSymbol(url.searchParams.get('symbol')||'');if(!core.autofill.isCompleteSymbol(symbol))throw fail('代號格式無效');const n=nameMap(loaded.entries)[symbol]||(prices.names?(await prices.names())?.[symbol]:null)||null,m=marketMap(loaded.entries)[symbol]||null;const q=await prices.quote(symbol);return {symbol,name:n,market:m||(q?((q.market||q.source)==='TPEX'?'上櫃':'上市'):null),security_type:core.autofill.inferSecurityType(symbol),found:!!n};}
   if(p==='/api/prices')return prices.getCloses(url.searchParams.get('symbol')||'',url.searchParams.get('from')||'',url.searchParams.get('to')||'');
   if(p==='/api/prices/status')return prices.status();
   if(p==='/api/preview-fees')return core.fees.previewFees(data,settings);
@@ -93,8 +119,9 @@ function createBackend({store,prices,now=()=>new Date()}){
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}
  async function saveSettings(text){const r=await store.saveSettings(text);invalidate();return r;}
+ async function saveAppSettingsPatch(patch){await store.saveAppSettings({...(await snapshot()).d.appSettings,...patch,updated_at:C().config.nowISO()});invalidate();}
  async function saveExcluded(list){await store.saveAppSettings({...(await snapshot()).d.appSettings,excluded:list,updated_at:C().config.nowISO()});invalidate();}
- return {api,invalidate,exportFile,saveExcluded,saveSettings,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
+ return {api,invalidate,exportFile,saveExcluded,saveSettings,saveAppSettingsPatch,prices,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
 }
 // ---------- 記憶體儲存（示範模式與測試）：與 Drive 相同的只追加語意 ----------
 function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},inboxText=null,label='示範模式（假資料）'}){
@@ -108,5 +135,5 @@ function createMemoryStore({journalText='',settings,schema,template,vocab,appSet
   async loadInbox(){return inboxText==null?null:{name:'inbox-owen.jsonl（示範）',id:'demo',text:inboxText};},
   get text(){return st.journalText;}};
 }
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,createBackend,createMemoryStore,createPriceSource,FILES});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,closedDates,REFRESH_MODES});
 })(typeof globalThis!=='undefined'?globalThis:window);

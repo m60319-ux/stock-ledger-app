@@ -4,7 +4,8 @@
 
 - 打包好的前端（HTML／CSS／JavaScript），由另一個私人 repo 產生；
 - `data/prices/`：證交所與櫃買中心**全市場**每日收盤價（公開資料，只有日期、代號、收盤價、市場別）；
-- `tools/fetch-prices.mjs` 與 `.github/workflows/pages.yml`：每個交易日抓收盤價並部署 GitHub Pages。
+- `tools/fetch-prices.mjs` 與 `.github/workflows/pages.yml`：每個交易日抓收盤價並部署 GitHub Pages；
+- `tools/fetch-intraday.mjs` 與 `.github/workflows/intraday.yml`：交易日 09:00–13:30（台北）每 30 分鐘抓全市場盤中成交價（證交所延遲報價）與代號名稱，只寫到 `intraday` 分支（`quotes.json`、`names.json`、`calendar.json`），不部署 Pages。
 
 這裡**沒有任何帳本資料**。帳本存在使用者自己的 Google Drive，登入後只在瀏覽器裡讀寫（Google Drive API，權限 `drive.file`：只能存取本 App 建立的檔案）。
 

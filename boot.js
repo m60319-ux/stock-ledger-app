@@ -22,7 +22,7 @@ const fetchText=async url=>{const r=await fetch(url,{cache:'no-cache'});if(!r.ok
 async function defaults(){const [settings,schema,template,vocab]=await Promise.all(['settings','schema','template','vocab'].map(n=>fetchJSON(`./defaults/${n}.json`)));return {settings,schema,template,vocab};}
 function start(backend,store){document.body.classList.remove('gate');g.LedgerBackend=backend;g.LedgerSession={backend,store};document.body.classList.add('static',store.kind==='demo'?'demo':'drive');
  if(store.kind==='demo'&&!document.querySelector('.demo-banner'))document.querySelector('header').insertAdjacentHTML('afterend','<div class="demo-banner">示範模式：全部是假資料，寫入只留在這個分頁，重新整理就還原。</div>');
- if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();mergeOnStart(backend,store);}
+ if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();mergeOnStart(backend,store);startPriceTimer();}
 // 啟動時合併 Owen 收件匣（冪等：同 id 不會重複寫入）；有合併、衝突或壞行時在畫面上方提示
 const fmtMerge=r=>`合併 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?'、重複匯入略過 '+r.duplicateImport.length+' 筆':''}${r.conflicts.length?'、衝突 '+r.conflicts.length+' 筆（未合併）':''}${r.invalid.length?'、壞行 '+r.invalid.length+' 筆（未合併）':''}`;
 function notice(html,warn){document.querySelector('.inbox-banner')?.remove();document.querySelector('header')?.insertAdjacentHTML('afterend',`<div class="inbox-banner${warn?' warn':''}" role="status">${html} <button type="button" class="link" onclick="this.parentNode.remove()">關閉</button></div>`);}
@@ -33,7 +33,7 @@ async function mergeOnStart(backend,store){try{await store.ensureInbox?.();const
 // ---------- 示範模式 ----------
 async function startDemo(){const d=await defaults(),[journalText,settings,app,inboxText]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchJSON('./demo/settings.json'),fetchJSON('./demo/app-settings.json'),fetchText('./demo/inbox-owen.ndjson').catch(()=>null)]);
  const store=S().createMemoryStore({journalText,settings,schema:d.schema,template:d.template,vocab:d.vocab,appSettings:app,inboxText});
- start(S().createBackend({store,prices:S().createPriceSource('./demo/prices/'),now:()=>new Date()}),store);}
+ start(S().createBackend({store,prices:S().createPriceSource('./demo/prices/',undefined,{intraday:'./demo/prices/intraday/'}),now:()=>new Date()}),store);}
 // ---------- 設定畫面 ----------
 function setupScreen(msg=''){screen('setup',`<h1>拾股・第一次設定</h1>
  <p>拾股的帳本放在你自己的 Google Drive。要先在 Google Cloud 建立一個「OAuth 用戶端 ID」（網頁應用程式），再貼到下面。用戶端 ID 不是密碼，可以公開。</p>
@@ -58,7 +58,7 @@ async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,
  const {ids,duplicates}=await S().discover(drive);
  if(!ids.journal)return importScreen();
  const store=S().createDriveStore({drive,ids,defaults:await defaults(),storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
- start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/')}),store);
+ start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null})}),store);
  if(duplicates.length)setTimeout(()=>alert('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。'),50);}
 // 載入 Google Picker（apis.google.com/js/api.js）
 function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
@@ -132,7 +132,10 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  <h2 id="excluded">不計入清單</h2><p class="muted">列在這裡的標的，紀錄仍保留在帳本（列表標「不計入」），但不計入庫存、已實現、股利、總損益、報酬率與帳戶總覽。改動會先把舊的 app-settings.json 備份到「拾股備份」。</p>
  <form id="ex-quick" class="card"><label>快速加入（每行一筆：代號 名稱，例如「1234 某某股票」）<textarea name="lines" rows="2" placeholder="1234 某某股票"></textarea></label><div class="actions"><button class="primary">加入不計入</button></div><p role="status" class="form-status"></p></form>
  <form id="ex-form" class="card"><div id="ex-rows">${(list.length?list:[{}]).map(x=>exRow(x)).join('')}</div><div class="actions"><button type="button" id="ex-add">＋ 新增一列</button><button class="primary">儲存清單</button></div><p role="status" class="form-status"></p></form>
- <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>
+ <h2>股價更新頻率</h2><form id="freq-form" class="card freq"><p class="muted">網站開著的時候，只在交易日台北時間 09:00–13:30 依這裡的頻率重新讀取股價；週末、休市日不更新。這個設定存在你的 Drive（app-settings.json），只影響你自己的網站；伺服器端的抓價排程固定每 30 分鐘一次，所有人共用。</p>
+ ${Object.entries(S().REFRESH_MODES).map(([k,t])=>`<label><input type="radio" name="freq" value="${k}" ${k===refreshMode(snap)?'checked':''}> ${esc(t)}</label>`).join('')}
+ <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」不受時段限制，但只能讀到最新已發布的那一份。</p><p role="status" class="form-status" id="freq-status"></p></form>
+ <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>${status.intraday?`<p>盤中快照：${esc(status.intraday.date)} ${esc(status.intraday.time||'')}${status.intraday.final?'（收盤）':''}，共 ${status.intraday.count} 檔。</p>`:'<p class="muted">盤中快照：尚無資料。</p>'}
  <h2>Owen 收件匣與追加檔</h2><p class="muted">Owen 只追加到 Drive「拾股／inbox-owen.jsonl」，網站每次開啟時依 id 合併進帳本（同 id 不會重複；內容不同的同 id 視為衝突、不合併）。收件匣本身網站只讀不改。</p>
  <p>${inboxId?'收件匣檔案 ID：<code>'+esc(inboxId)+'</code>':'（這個儲存體沒有收件匣）'}</p>
  <div id="merge-report">${mergeReport(backend.lastMerge)}</div>
@@ -168,10 +171,37 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  root.querySelector('#merge-now').onclick=async()=>{ms.textContent='檢查中…';try{const r=await backend.mergeInbox();ms.textContent=r?'完成':'沒有收件匣';if(r){show(r);if(r.merged.length)await g.ledgerReload();}}catch(e){ms.textContent=e.message;}};
  root.querySelector('#delta-file').onchange=async e=>{const f=e.target.files[0];if(!f)return;ms.textContent='合併中…';try{const {text}=S().decodeExact(new Uint8Array(await f.arrayBuffer()));const r=await backend.mergeText(text,f.name);show(r);ms.textContent='完成';if(r.merged.length)await g.ledgerReload();}catch(err){ms.textContent=err.message;}};
  if(location.hash.includes('focus=excluded'))root.querySelector('#excluded')?.scrollIntoView();
+ root.querySelector('#freq-form').onchange=async e=>{const st=root.querySelector('#freq-status');st.textContent='儲存中…';try{await backend.saveAppSettingsPatch({priceRefresh:e.target.value});st.textContent='已儲存：'+S().REFRESH_MODES[e.target.value];}catch(err){st.textContent=err.message;}};
  const so=root.querySelector('#signout');if(so)so.onclick=()=>{try{if(token)g.google?.accounts?.oauth2?.revoke(token,()=>{});}catch{}token=null;location.reload();};}
 const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`)].map(t=>`<div class="warning">${t}</div>`).join('')}`;
 const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value="${esc(x.symbol||'')}" autocomplete="off"></label><label>名稱<input name="name" value="${esc(x.name||'')}"></label><label>原因<input name="reason" value="${esc(x.reason||'')}"></label><button type="button" data-ex-del>移除</button></div>`;
-g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});}};
+g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});if(page==='holdings'||page==='overview')priceBar(root).catch(()=>{});}};
+// ---------- 股價更新：頻率設定、盤中自動更新、「立即更新」----------
+const DEFAULT_MODE='30',COOLDOWN=60e3;
+const refreshMode=snap=>{const m=snap?.d?.appSettings?.priceRefresh;return m&&m in S().REFRESH_MODES?m:DEFAULT_MODE;};
+const two=n=>String(n).padStart(2,'0');
+const fmtTaipei=iso=>{if(!iso)return '—';const t=new Date(Date.parse(iso)+8*3600e3);return `${t.getUTCFullYear()}/${two(t.getUTCMonth()+1)}/${two(t.getUTCDate())} ${two(t.getUTCHours())}:${two(t.getUTCMinutes())}`;};
+const ymd=d=>String(d||'').replaceAll('-','/');
+let lastClick=0,refreshing=null;const done=new Set();
+function dataLabel(st){const a=st?.active;if(!a)return '尚無股價資料';
+ if(a.kind==='intraday')return a.final?`資料：今日收盤快照 ${ymd(a.date)} ${esc(a.time||'13:30')}（延遲報價；官方收盤價約 14:40 後補上）`:`資料：盤中快照 ${ymd(a.date)} ${esc(a.time||'')}（延遲報價，伺服器每 30 分鐘一份）`;
+ return `資料：收盤價 ${ymd(a.date)}（證交所／櫃買中心）`;}
+async function refreshPrices(){const sess=g.LedgerSession;if(!sess)return null;if(refreshing)return refreshing;
+ refreshing=(async()=>{const {backend}=sess;backend.prices.refresh();const st=await backend.prices.status();backend.invalidate();await g.ledgerReload();return st;})();
+ try{return await refreshing;}finally{refreshing=null;}}
+async function priceBar(root){const sess=g.LedgerSession;if(!sess?.backend?.prices)return;const sec=root.querySelector('section');if(!sec||sec.querySelector('.pricebar'))return;
+ const st=await sess.backend.prices.status();
+ const bar=document.createElement('div');bar.className='pricebar';
+ bar.innerHTML=`<button type="button" id="price-now">立即更新</button><div class="pb-text"><b>最後更新：${fmtTaipei(st.fetchedAt)}</b><small class="muted">${dataLabel(st)}</small></div>`;
+ const h=sec.querySelector('h1');(h?h.after(bar):sec.prepend(bar));
+ const btn=bar.querySelector('button');
+ const tick=()=>{const left=Math.ceil((lastClick+COOLDOWN-Date.now())/1000);if(left>0){btn.disabled=true;btn.textContent=`${left} 秒後可再按`;setTimeout(tick,1000);}else{btn.disabled=false;btn.textContent='立即更新';}};
+ tick();
+ btn.onclick=async()=>{if(Date.now()<lastClick+COOLDOWN)return;lastClick=Date.now();btn.disabled=true;btn.textContent='更新中…';try{await refreshPrices();}catch(e){btn.textContent='更新失敗';}};}
+async function closedList(){const p=g.LedgerSession?.backend?.prices;if(!p)return [];const cal=await p.calendar().catch(()=>null);return S().closedDates(cal);}
+function startPriceTimer(){if(g.__priceTimer)return;g.__priceTimer=setInterval(async()=>{try{const sess=g.LedgerSession;if(!sess||document.hidden)return;const snap=await sess.backend.snapshot(),mode=refreshMode(snap);if(mode==='off')return;
+ const due=S().dueSlot(mode,new Date(),await closedList(),done);if(!due)return;done.add(due.key);await refreshPrices();}catch{}},30e3);}
+g.LedgerPriceRefresh={refreshPrices,dataLabel,fmtTaipei};
 // 未處理的 Drive 登入過期：回到登入畫面
 g.addEventListener('unhandledrejection',e=>{if(e.reason?.code==='AUTH')signInScreen('登入已過期，請重新登入');});
 async function seedDemoPicker(){const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=drive.addUserFile('拾股交接','',null);drive.files.get(folder.id).folder=true;drive.addUserFile('journal-示範.jsonl',j,folder.id);drive.addUserFile('settings-示範.json',st,folder.id);}
