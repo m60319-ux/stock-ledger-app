@@ -26,10 +26,17 @@ function start(backend,store){document.body.classList.remove('gate');g.LedgerBac
 // 啟動時合併 Owen 收件匣（冪等：同 id 不會重複寫入）；有合併、衝突或壞行時在畫面上方提示
 const fmtMerge=r=>`合併 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?'、重複匯入略過 '+r.duplicateImport.length+' 筆':''}${r.conflicts.length?'、衝突 '+r.conflicts.length+' 筆（未合併）':''}${r.invalid.length?'、壞行 '+r.invalid.length+' 筆（未合併）':''}`;
 function notice(html,warn){document.querySelector('.inbox-banner')?.remove();document.querySelector('header')?.insertAdjacentHTML('afterend',`<div class="inbox-banner${warn?' warn':''}" role="status">${html} <button type="button" class="link" onclick="this.parentNode.remove()">關閉</button></div>`);}
-async function mergeOnStart(backend,store){try{await store.ensureInbox?.();const r=await backend.mergeInbox();if(!r)return;
-  if(r.merged.length)await g.ledgerReload();
-  if(r.merged.length||r.conflicts.length||r.invalid.length)notice(`Owen 收件匣：${esc(fmtMerge(r))}。${r.conflicts.length||r.invalid.length?'詳情在「更多」頁。':''}`,!!(r.conflicts.length||r.invalid.length));}
- catch(e){notice('Owen 收件匣合併失敗：'+esc(e.message),true);}}
+async function mergeOnStart(backend,store){const msgs=[];let warn=false,reload=false;
+ try{await store.ensureInbox?.();const r=await backend.mergeInbox();
+  if(r){reload||=r.merged.length>0;if(r.merged.length||r.conflicts.length||r.invalid.length){msgs.push(`Owen 收件匣：${esc(fmtMerge(r))}。`);warn||=!!(r.conflicts.length||r.invalid.length);}}}
+ catch(e){msgs.push('Owen 收件匣合併失敗：'+esc(e.message));warn=true;}
+ // 連結的 Owen 收件匣（Owen 自己建立的檔案）：每次開啟讀取並依 id 合併；讀不到（權限過期／檔案刪除）就請 Kay 重新選一次
+ try{for(const x of await backend.mergeLinked()){
+   if(!x.ok){warn=true;msgs.push(x.relink?`讀不到 Owen 收件匣「${esc(x.name)}」：<b>請重新選一次 Owen 收件匣</b>（<a href="#/more?focus=owen">設定 › Owen 收件匣</a>）。`:`Owen 收件匣「${esc(x.name)}」讀取失敗：${esc(x.error)}`);continue;}
+   const r=x.report;reload||=r.merged.length>0;if(r.merged.length||r.conflicts.length||r.invalid.length){msgs.push(`Owen 收件匣「${esc(x.name)}」：${esc(fmtMerge(r))}。`);warn||=!!(r.conflicts.length||r.invalid.length);}}}
+ catch(e){msgs.push('連結的 Owen 收件匣合併失敗：'+esc(e.message));warn=true;}
+ if(reload)await g.ledgerReload();
+ if(msgs.length)notice(msgs.join(' ')+(warn?' 詳情在「設定」頁。':''),warn);}
 // ---------- 示範模式 ----------
 async function startDemo(){const d=await defaults(),[journalText,settings,app,inboxText]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchJSON('./demo/settings.json'),fetchJSON('./demo/app-settings.json'),fetchText('./demo/inbox-owen.ndjson').catch(()=>null)]);
  const store=S().createMemoryStore({journalText,settings,schema:d.schema,template:d.template,vocab:d.vocab,appSettings:app,inboxText});
@@ -63,16 +70,16 @@ async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,
 // 載入 Google Picker（apis.google.com/js/api.js）
 function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
 // 示範模式的「假選檔視窗」：列出假 Drive 裡「拾股交接」資料夾的檔案（假資料），選完走與真的 Picker 相同的讀取流程
-function fakePicker(drive){return new Promise(res=>{const files=[...drive.files.values()].filter(f=>!f.appProperties.stockLedgerApp&&!f.folder);
+function fakePicker(drive,opt={}){return new Promise(res=>{const files=[...drive.files.values()].filter(f=>!f.appProperties.stockLedgerApp&&!f.folder&&(!opt.fileIds||opt.fileIds.includes(f.id)));
  document.body.insertAdjacentHTML('beforeend',`<div class="fake-picker" role="dialog" aria-label="選擇檔案"><div class="fp-box"><h3>選擇要匯入的拾股檔案 <small>（示範：假的 Google Drive）</small></h3><p class="muted">我的雲端硬碟 › 拾股交接</p>${files.map(f=>`<label class="fp-row"><input type="checkbox" value="${esc(f.id)}"> 📄 ${esc(f.name)} <span class="muted">${(new TextEncoder().encode(f.text).length/1024).toFixed(1)} KB</span></label>`).join('')}<div class="actions"><button type="button" class="fp-cancel">取消</button><button type="button" class="primary fp-ok">選取</button></div></div></div>`);
  const el=document.querySelector('.fake-picker'),done=v=>{el.remove();res(v);};el.querySelector('.fp-cancel').onclick=()=>done([]);
  el.querySelector('.fp-ok').onclick=()=>done([...el.querySelectorAll('input:checked')].map(i=>{const f=drive.files.get(i.value);return {id:f.id,name:f.name};}));});}
 // Google Picker：只讀使用者選的檔案（drive.file）
-async function pickFromDrive(drv,fake){if(fake)return fakePicker(drv);
+async function pickFromDrive(drv,fake,opt={}){if(fake)return fakePicker(drv,opt);
   if(!CFG.googleApiKey)throw new Error('「從 Google Drive 選檔案」還在設定中（網站尚未設定 Google Picker 的 API 金鑰）。請先用下方「從這台裝置選檔案」，或等 Jason 通知設定完成。');
   await loadPickerApi();const tok=await getToken(),P=g.google.picker;
-  return new Promise((res,rej)=>{const view=new P.DocsView(P.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(false).setMode(P.DocsViewMode.LIST);
-   const picker=new P.PickerBuilder().setOAuthToken(tok).setDeveloperKey(CFG.googleApiKey).setAppId(String(CFG.googleAppId||(clientId().split('-')[0]))).setOrigin(location.origin).setLocale('zh-TW').setTitle('選擇要匯入的拾股檔案').addView(view).addView(new P.DocsView(P.ViewId.RECENTLY_PICKED)).enableFeature(P.Feature.MULTISELECT_ENABLED)
+  return new Promise((res,rej)=>{const view=new P.DocsView(P.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(false).setMode(P.DocsViewMode.LIST);if(opt.fileIds)view.setFileIds(opt.fileIds.join(','));
+   const picker=new P.PickerBuilder().setOAuthToken(tok).setDeveloperKey(CFG.googleApiKey).setAppId(String(CFG.googleAppId||(clientId().split('-')[0]))).setOrigin(location.origin).setLocale('zh-TW').setTitle(opt.title||'選擇要匯入的拾股檔案').addView(view).addView(new P.DocsView(P.ViewId.RECENTLY_PICKED)).enableFeature(P.Feature.MULTISELECT_ENABLED)
     .setCallback(d=>{if(d[P.Response.ACTION]===P.Action.PICKED)res((d[P.Response.DOCUMENTS]||[]).map(x=>({id:x[P.Document.ID],name:x[P.Document.NAME],mimeType:x[P.Document.MIME_TYPE]})));else if(d[P.Response.ACTION]===P.Action.CANCEL)res([]);}).build();picker.setVisible(true);});}
 function importScreen(msg=''){screen('import',`<h1>把帳本放進 Google Drive</h1>${demoImport?`<div class="demo-banner">${demoPicker?'示範：從假的 Google Drive 選檔匯入（假資料，不會連到 Google）。':'示範匯入：檔案只上傳到這個分頁裡的「假 Drive」，不會連到 Google。可用來確認行數與 SHA-256 比對。'}</div>`:''}<p>Drive 上還沒有拾股帳本。請選擇帳本檔案，App 會在你的 Drive 建立「拾股」資料夾並上傳一份，上傳後自動下載比對行數、位元組數與 SHA-256。原始檔案不會被修改或刪除。</p>
  <section class="card" id="drive-pick"><h2>從 Google Drive 選檔案匯入</h2><p class="muted">選 Drive 上已放好的 journal（.jsonl）與 settings.json（可一次選兩個，例如「拾股交接」資料夾）。拾股只會讀取你選的檔案，不會修改或刪除它們。</p>
@@ -117,7 +124,7 @@ const fmtTpe=iso=>{if(!iso)return '—';const t=new Date(Date.parse(iso)+8*3600e
 // 「代號 名稱」每行一筆（例：1234 某某股票），代號轉大寫
 const parseExLines=text=>String(text||'').split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{const [symbol,...rest]=l.split(/\s+/);return {symbol:symbol.toUpperCase(),name:rest.join(' ')||null,reason:null};}).filter(x=>/^[0-9A-Z]{4,6}$/.test(x.symbol));
 let demoDrive=null,lastImportHtml='';
-async function demoPickDrive(){if(demoDrive)return demoDrive;demoDrive=S().createMemoryDrive();const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=demoDrive.addUserFile('拾股交接','',null);demoDrive.files.get(folder.id).folder=true;demoDrive.addUserFile('journal-示範.jsonl',j,folder.id);demoDrive.addUserFile('settings-示範.json',st,folder.id);return demoDrive;}
+async function demoPickDrive(){if(demoDrive)return demoDrive;demoDrive=S().createMemoryDrive();const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=demoDrive.addUserFile('拾股交接','',null);demoDrive.files.get(folder.id).folder=true;demoDrive.addUserFile('journal-示範.jsonl',j,folder.id);demoDrive.addUserFile('settings-示範.json',st,folder.id);demoDrive.addUserFile('owen-inbox.jsonl',await fetchText('./demo/owen-inbox.ndjson'),folder.id);return demoDrive;}
 async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;const {backend,store}=sess,inboxId=store.ids?.[S().INBOX]||(store.loadInbox&&store.kind==='demo'?'示範':null),snap=await backend.snapshot(),list=[...snap.ex.values()],status=await backend.api('/api/prices/status');
  const info=store.info?await store.info().catch(()=>null):null,isDemo=store.kind==='demo',lines=snap.loaded.entries.length;
  root.innerHTML=`<section data-page="more"><h1>更多・設定</h1>
@@ -136,7 +143,11 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  ${Object.entries(S().REFRESH_MODES).map(([k,t])=>`<label><input type="radio" name="freq" value="${k}" ${k===refreshMode(snap)?'checked':''}> ${esc(t)}</label>`).join('')}
  <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」不受時段限制，但只能讀到最新已發布的那一份。</p><p role="status" class="form-status" id="freq-status"></p></form>
  <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>${status.intraday?`<p>盤中快照：${esc(status.intraday.date)} ${esc(status.intraday.time||'')}${status.intraday.final?'（收盤）':''}，共 ${status.intraday.count} 檔。</p>`:'<p class="muted">盤中快照：尚無資料。</p>'}
- <h2>Owen 收件匣與追加檔</h2><p class="muted">Owen 只追加到 Drive「拾股／inbox-owen.jsonl」，網站每次開啟時依 id 合併進帳本（同 id 不會重複；內容不同的同 id 視為衝突、不合併）。收件匣本身網站只讀不改。</p>
+ <h2 id="owen">Owen 收件匣</h2>
+ <div class="card"><p class="muted">Owen 用他自己的 Google Drive 工具建立一個純文字收件匣（例如「拾股交接／owen-inbox.jsonl」），每次整檔重寫：保留舊的每一行、新紀錄加在最後。你在這裡選一次那個檔案，之後網站每次開啟都會讀它，依 id 合併進帳本（同 id 相同略過、內容不同列為衝突不合併、import_key 重複略過、壞行列出行號）。網站只讀這個檔案，不會修改或刪除。</p>
+ <div id="linked-list">${linkedHtml(await backend.linkedConf(),backend.linkedStatus)}</div>
+ <div class="actions"><button type="button" class="primary" id="link-owen">連結 Owen 收件匣（從 Google Drive 選檔案）</button></div><p role="status" class="form-status" id="link-status"></p></div>
+ <h3>網站建立的收件匣與追加檔</h3><p class="muted">舊方式仍可用：Drive「拾股／inbox-owen.jsonl」（網站建立），每次開啟時一樣依 id 合併。收件匣本身網站只讀不改。</p>
  <p>${inboxId?'收件匣檔案 ID：<code>'+esc(inboxId)+'</code>':'（這個儲存體沒有收件匣）'}</p>
  <div id="merge-report">${mergeReport(backend.lastMerge)}</div>
  <div class="actions"><button id="merge-now">立即檢查收件匣</button><label class="button">匯入追加檔（.jsonl）<input type="file" id="delta-file" hidden></label></div><p role="status" class="form-status" id="merge-status"></p>
@@ -170,9 +181,27 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  const ms=root.querySelector('#merge-status'),show=r=>{root.querySelector('#merge-report').innerHTML=mergeReport(r);};
  root.querySelector('#merge-now').onclick=async()=>{ms.textContent='檢查中…';try{const r=await backend.mergeInbox();ms.textContent=r?'完成':'沒有收件匣';if(r){show(r);if(r.merged.length)await g.ledgerReload();}}catch(e){ms.textContent=e.message;}};
  root.querySelector('#delta-file').onchange=async e=>{const f=e.target.files[0];if(!f)return;ms.textContent='合併中…';try{const {text}=S().decodeExact(new Uint8Array(await f.arrayBuffer()));const r=await backend.mergeText(text,f.name);show(r);ms.textContent='完成';if(r.merged.length)await g.ledgerReload();}catch(err){ms.textContent=err.message;}};
+ const ls=root.querySelector('#link-status'),drvFor=async()=>isDemo?await demoPickDrive():g.__ledgerDrive;
+ async function linkPicked(docs,replace){const d=docs.find(x=>/\.(jsonl|ndjson|txt)$/i.test(x.name||''))||docs[0];if(!d)return;
+  if(isDemo){const drv=await demoPickDrive();store.addLinked(d.id,d.name,await drv.download(d.id));}
+  if(replace&&replace!==d.id)await backend.unlinkInbox(replace);
+  await backend.linkInbox(d.id,d.name);ls.textContent='已連結，讀取中…';const res=(await backend.mergeLinked()).find(x=>x.id===d.id);
+  ls.textContent=res?.ok?`已連結「${d.name}」：${fmtMerge(res.report)}。`:`已連結，但讀取失敗：${res?.error||''}`;await g.ledgerReload();}
+ root.querySelector('#link-owen').onclick=async e=>{const b=e.target;b.disabled=true;ls.textContent='';try{const docs=await pickFromDrive(await drvFor(),isDemo,{title:'選擇 Owen 的收件匣（.jsonl 純文字）'});if(docs.length)await linkPicked(docs);}catch(err){ls.textContent=err.message;}finally{b.disabled=false;}};
+ root.querySelector('#linked-list').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const id=b.dataset.id;b.disabled=true;
+  try{if(b.dataset.act==='unlink'){if(!confirm('解除連結這個 Owen 收件匣？已合併進帳本的紀錄不受影響；檔案本身不會被刪除。'))return;await backend.unlinkInbox(id);await g.ledgerReload();}
+   else if(b.dataset.act==='relink'){const docs=await pickFromDrive(await drvFor(),isDemo,{fileIds:[id],title:'請重新選一次 Owen 收件匣'});if(docs.length)await linkPicked(docs,id);}
+   else if(b.dataset.act==='read'){const res=(await backend.mergeLinked()).find(x=>x.id===id);ls.textContent=res?.ok?`「${res.name}」：${fmtMerge(res.report)}。`:`讀取失敗：${res?.error||''}`;if(res?.report?.merged.length)await g.ledgerReload();else root.querySelector('#linked-list').innerHTML=linkedHtml(await backend.linkedConf(),backend.linkedStatus);}}
+  catch(err){ls.textContent=err.message;}finally{b.disabled=false;}};
+ if(location.hash.includes('focus=owen'))root.querySelector('#owen')?.scrollIntoView();
  if(location.hash.includes('focus=excluded'))root.querySelector('#excluded')?.scrollIntoView();
  root.querySelector('#freq-form').onchange=async e=>{const st=root.querySelector('#freq-status');st.textContent='儲存中…';try{await backend.saveAppSettingsPatch({priceRefresh:e.target.value});st.textContent='已儲存：'+S().REFRESH_MODES[e.target.value];}catch(err){st.textContent=err.message;}};
  const so=root.querySelector('#signout');if(so)so.onclick=()=>{try{if(token)g.google?.accounts?.oauth2?.revoke(token,()=>{});}catch{}token=null;location.reload();};}
+const linkedHtml=(conf,status)=>{if(!conf.ids.length)return '<p>尚未連結 Owen 自己建立的收件匣。</p>';
+ return conf.ids.map(id=>{const m=conf.meta[id]||{},st=status.find(x=>x.id===id),name=st?.name||m.name||id;
+  const state=!st?'<span class="muted">這次開啟尚未讀取</span>':st.ok?`上次合併 ${esc(fmtTpe(st.at))}：新增 ${st.report.merged.length} 筆、已在帳本 ${st.report.already} 筆${st.report.duplicateImport.length?`、import_key 重複略過 ${st.report.duplicateImport.length} 筆`:''}${st.report.conflicts.length?`、<span class="fail">衝突 ${st.report.conflicts.length} 筆（未合併）</span>`:''}${st.report.invalid.length?`、<span class="fail">壞行 ${st.report.invalid.length}</span>`:''}`:`<span class="fail">${st.relink?'讀不到這個檔案（權限過期或檔案被移除）：請重新選一次 Owen 收件匣':'讀取失敗：'+esc(st.error)}</span>`;
+  const detail=st?.ok?mergeReport(st.report).replace(/^<p>.*?<\/p>/,''):'';
+  return `<div class="linked-row"><p><b>📄 ${esc(name)}</b> <span class="muted">已連結 ${esc(fmtTpe(m.linked_at))}</span><br>${state}</p>${detail}<div class="actions">${st&&!st.ok&&st.relink?`<button type="button" class="primary" data-act="relink" data-id="${esc(id)}">請重新選一次 Owen 收件匣</button>`:`<button type="button" data-act="read" data-id="${esc(id)}">立即讀取</button>`}<button type="button" data-act="unlink" data-id="${esc(id)}">解除連結</button></div></div>`;}).join('');};
 const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`)].map(t=>`<div class="warning">${t}</div>`).join('')}`;
 const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value="${esc(x.symbol||'')}" autocomplete="off"></label><label>名稱<input name="name" value="${esc(x.name||'')}"></label><label>原因<input name="reason" value="${esc(x.reason||'')}"></label><button type="button" data-ex-del>移除</button></div>`;
 g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});if(page==='holdings'||page==='overview')priceBar(root).catch(()=>{});}};

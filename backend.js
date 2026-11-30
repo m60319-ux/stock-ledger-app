@@ -118,14 +118,24 @@ function createBackend({store,prices,now=()=>new Date()}){
   invalidate();const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}
+ // ---------- 連結的 Owen 收件匣（Owen 用自己的連接器建立、Kay 用選檔視窗授權給本 App；網站只讀不寫）----------
+ let linkedStatus=[];
+ const linkedConf=async()=>{const a=(await snapshot()).d.appSettings||{};return {ids:Array.isArray(a.ownerInboxIds)?a.ownerInboxIds.filter(x=>typeof x==='string'&&x):[],meta:a.ownerInboxMeta&&typeof a.ownerInboxMeta==='object'?a.ownerInboxMeta:{}};};
+ async function mergeLinked(){const {ids,meta}=await linkedConf(),out=[];
+  for(const id of ids){try{if(!store.loadLinked)throw fail('這個儲存體不支援連結收件匣');const f=await store.loadLinked(id);const r=await mergeText(f.text,f.name);out.push({id,name:f.name,ok:true,report:r,at:r.at});}
+   catch(e){out.push({id,name:meta[id]?.name||id,ok:false,relink:[401,403,404].includes(e.status)||e.code==='AUTH',error:e.message,at:new Date().toISOString()});}}
+  linkedStatus=out;return out;}
+ async function linkInbox(id,name){if(typeof id!=='string'||!id)throw fail('檔案 ID 無效');const {ids,meta}=await linkedConf();
+  await saveAppSettingsPatch({ownerInboxIds:[...new Set([...ids,id])],ownerInboxMeta:{...meta,[id]:{name:name||null,linked_at:C().config.nowISO()}}});}
+ async function unlinkInbox(id){const {ids,meta}=await linkedConf(),m={...meta};delete m[id];await saveAppSettingsPatch({ownerInboxIds:ids.filter(x=>x!==id),ownerInboxMeta:m});linkedStatus=linkedStatus.filter(x=>x.id!==id);}
  async function saveSettings(text){const r=await store.saveSettings(text);invalidate();return r;}
  async function saveAppSettingsPatch(patch){await store.saveAppSettings({...(await snapshot()).d.appSettings,...patch,updated_at:C().config.nowISO()});invalidate();}
  async function saveExcluded(list){await store.saveAppSettings({...(await snapshot()).d.appSettings,excluded:list,updated_at:C().config.nowISO()});invalidate();}
- return {api,invalidate,exportFile,saveExcluded,saveSettings,saveAppSettingsPatch,prices,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
+ return {api,invalidate,exportFile,saveExcluded,saveSettings,saveAppSettingsPatch,mergeLinked,linkInbox,unlinkInbox,linkedConf,get linkedStatus(){return linkedStatus;},prices,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
 }
 // ---------- 記憶體儲存（示範模式與測試）：與 Drive 相同的只追加語意 ----------
 function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},inboxText=null,label='示範模式（假資料）'}){
- const st={journalText,version:1,appSettings};
+ const st={journalText,version:1,appSettings},linked=new Map();
  return {kind:'demo',label,fileName:'demo-journal.jsonl',
   async load(){return {journalText:st.journalText,settings,schema,template,vocab,appSettings:st.appSettings};},
   async append(build){const base=st.journalText,{lines,result}=await build(base);if(lines){if(st.journalText!==base)throw fail('帳本已被其他裝置修改，請重試',409);st.journalText=base+(base&&!base.endsWith('\n')?'\n':'')+lines;st.version++;}return result;},
@@ -133,6 +143,9 @@ function createMemoryStore({journalText='',settings,schema,template,vocab,appSet
   async saveSettings(text){settings=JSON.parse(text);st.hasSettings=true;return {created:true};},
   async info(){return {journal:{createdTime:null,modifiedTime:null,bytes:null},hasSettings:!!st.hasSettings,email:null,name:null};},
   async loadInbox(){return inboxText==null?null:{name:'inbox-owen.jsonl（示範）',id:'demo',text:inboxText};},
+  // 示範：Owen 自己建立、Kay 用選檔視窗連結的收件匣（只讀）
+  addLinked(id,name,text){linked.set(id,{name,text});},
+  async loadLinked(id){const f=linked.get(id);if(!f)throw fail('Google Drive 錯誤 404：找不到檔案或沒有權限',404);return {id,name:f.name,text:f.text};},
   get text(){return st.journalText;}};
 }
 g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,closedDates,REFRESH_MODES});
