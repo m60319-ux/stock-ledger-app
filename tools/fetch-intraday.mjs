@@ -4,6 +4,7 @@
 // 代號清單取自 main 分支的 data/prices/latest.json（全市場收盤價清單），扣掉 PRICE_OMIT。
 // 用法：node tools/fetch-intraday.mjs --out <intraday 分支目錄> --list data/prices/latest.json [--summary FILE]
 //   - 週末、休市日（證交所休市日曆 calendar.json）、09:00 前、14:00 後：不抓（GitHub 排程常延遲 5–30 分鐘，13:30 那一次最晚到 14:00 仍會執行）、不寫 quotes.json（只更新休市日曆）。
+//   - --manual（或環境變數 MANUAL=true，網站「立即更新」經代理觸發）：交易日 14:00 後也抓一次（證交所報價在收盤後到隔日開盤前仍是當天 13:30 收盤價），可在證交所／櫃買每日收盤行情公布前就拿到今天收盤價。
 //   - 13:25 之後開跑的那一次＝收盤那一次：等到 13:31 再抓，若多數代號的成交時間還沒到 13:30 就每 90 秒重抓，最多到 13:40，
 //     抓到 13:30 收盤集合競價結果時標記 final:true。
 //   - 證交所回的資料日期不是今天（臨時休市，例如颱風假）→ 不寫。
@@ -43,11 +44,12 @@ async function refreshCalendar(file,today){let cal={};try{cal=JSON.parse(fs.read
 async function main(){const args=process.argv.slice(2),arg=(k,d)=>{const i=args.indexOf(k);return i>=0?args[i+1]:d;};
  const out=path.resolve(arg('--out','.')),listFile=arg('--list','data/prices/latest.json'),summaryFile=arg('--summary',null);
  const omit=new Set(String(process.env.PRICE_OMIT||'').split(/[\s,]+/).filter(Boolean).map(s=>s.toUpperCase()));
+ const manual=args.includes('--manual')||process.env.MANUAL==='true';
  const done=s=>{console.log(s.message);if(summaryFile)fs.writeFileSync(summaryFile,JSON.stringify(s));};
  fs.mkdirSync(out,{recursive:true});let now=taipei();
  const closed=await refreshCalendar(path.join(out,'calendar.json'),now.date);
  if(!isTradingDay(now.date,now.dow,closed))return done({wrote:false,message:`${now.date} 休市（週末或休市日），不抓`});
- if(now.min<OPEN||now.min>LATE)return done({wrote:false,message:`台北 ${now.hms} 不在 09:00–13:30 交易時段，不抓`});
+ if(now.min<OPEN||now.min>LATE&&!manual)return done({wrote:false,message:`台北 ${now.hms} 不在 09:00–13:30 交易時段，不抓`});
  const latest=JSON.parse(fs.readFileSync(listFile,'utf8'));
  const list=Object.entries(latest.c||{}).filter(([s])=>!omit.has(s)).map(([s,v])=>[s,v[2]==='O'?'O':'T']);
  const closing=now.min>=CLOSE-5;let rows,failed,final=false;
