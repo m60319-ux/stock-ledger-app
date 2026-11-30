@@ -10,7 +10,8 @@ const demoParam=new URLSearchParams(location.search).get('demo');
 const demo=demoParam!=null&&demoParam!=='import',demoImport=demoParam==='import';
 const SCOPE='https://www.googleapis.com/auth/drive.file';
 const CLIENT_RE=/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
-const clientId=()=>CFG.googleClientId||LS.getItem('ledger.clientId')||'';
+// 這台裝置手動貼的 ID（localStorage）優先於網站內建的 ID，方便臨時改用其他用戶端
+const clientId=()=>LS.getItem('ledger.clientId')||CFG.googleClientId||'';
 const origin=()=>location.origin;
 const ready=()=>{document.body.dataset.ready='1';};
 const screen=(page,html)=>{document.body.removeAttribute('data-ready');document.body.classList.add('gate');app().innerHTML=`<section data-page="${page}" class="static-screen">${html}</section>`;ready();};
