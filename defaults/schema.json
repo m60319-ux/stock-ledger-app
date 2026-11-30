@@ -1,0 +1,579 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kay 台股操作日誌 entry（schema v2）",
+  "type": "object",
+  "required": [
+    "id",
+    "datetime",
+    "action"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "datetime": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "datetime_estimated": {
+      "type": "boolean",
+      "description": "datetime 為佔位／推估值（例如入金日期未知時暫填最早已知交易日）；為 true 時 missing 應含 datetime"
+    },
+    "account": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "投資帳戶分類，例如 ETF、富邦、未分類。ETF 與 富邦 是同一個富邦證券帳戶裡的 App 分類（settings.json broker_account_group）；持股與損益依分類分開算，現金請看合併"
+    },
+    "symbol": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "入金/出金可為 null"
+    },
+    "name": {
+      "type": "string"
+    },
+    "action": {
+      "enum": [
+        "買",
+        "賣",
+        "不買",
+        "不賣",
+        "觀望",
+        "入金",
+        "出金",
+        "現金股利",
+        "股票股利",
+        "分割",
+        "減資",
+        "其他調整",
+        "檢討"
+      ],
+      "description": "買/賣 為交易；不買/不賣/觀望/檢討 為決策紀錄，不影響記帳；其餘為非交易類事件（見 README action 表）"
+    },
+    "price": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "quantity": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "unit": {
+      "enum": [
+        "張",
+        "股",
+        null
+      ]
+    },
+    "currency": {
+      "const": "TWD"
+    },
+    "trade_type": {
+      "enum": [
+        "現股",
+        "零股",
+        "當沖",
+        "融資",
+        "融券",
+        null
+      ]
+    },
+    "security_type": {
+      "enum": [
+        "股票",
+        "ETF",
+        "債券ETF",
+        "其他",
+        null
+      ],
+      "description": "決定證交稅率"
+    },
+    "executed": {
+      "type": "boolean",
+      "description": "是否實際成交；只有 executed=true 的 買/賣 進入記帳"
+    },
+    "gross_amount": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "成交金額 = 價格 × 股數"
+    },
+    "commission": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "手續費（元）"
+    },
+    "commission_estimated": {
+      "type": "boolean",
+      "description": "true 表示依 settings.json 公式估算"
+    },
+    "tax": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "證交稅（元），僅賣出"
+    },
+    "tax_estimated": {
+      "type": "boolean"
+    },
+    "other_fees": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "融資利息、借券費等，可空"
+    },
+    "net_amount": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "實際現金流：買入為負（成交金額+手續費），賣出為正（成交金額−手續費−證交稅）"
+    },
+    "cash_amount": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "入金/出金/現金股利 金額（入金、股利為正，出金為負），股利請填扣除匯費、補充保費後實收"
+    },
+    "dividend_per_share": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "現金股利每股元數"
+    },
+    "stock_dividend_rate": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "股票股利每股配股元數（面額 10 元，配 1 元 = 每千股配 100 股）"
+    },
+    "shares_change": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "股票股利/分割/減資造成的股數變化（股），實際入帳數為準"
+    },
+    "split_ratio": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "分割或減資換股比例：新股數/舊股數，例如 1 拆 4 填 4，減資 30% 填 0.7"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "market_context": {
+      "type": "string"
+    },
+    "taiex": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "當下或當日加權指數"
+    },
+    "emotion": {
+      "type": "string",
+      "description": "情緒。新紀錄請用 vocab.json emotions 內的詞（可用「、」分隔多個）；舊資料保留原字串"
+    },
+    "confidence": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 5
+    },
+    "expectation": {
+      "type": "string"
+    },
+    "stop_loss": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "take_profit": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "判斷依據標籤。新紀錄請用 vocab.json tags 內的詞；不在詞彙表的字串仍允許（enum-with-fallback）"
+    },
+    "missing": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "outcome": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "事後檢討結果（v2 結構）；null 表示尚未檢討",
+      "properties": {
+        "reviewed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "verdict": {
+          "enum": [
+            "對",
+            "錯",
+            "不確定"
+          ]
+        },
+        "score": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 5
+        },
+        "lesson": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "corrects": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "closed_lot": {
+      "type": "boolean",
+      "description": "true = 由券商已實現損益檔匯入的已平倉部位（一筆賣出含配對好的買入成本）。不進入現有持股的移動平均成本，已實現損益直接採用 realized_pnl"
+    },
+    "cost_basis": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "已平倉部位的買入成本（含買手續費），= 券商檔「投資成本」"
+    },
+    "buy_commission": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "已平倉部位的買入手續費合計（可能是多筆買入加總）"
+    },
+    "buy_date": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "已平倉部位的買入日期；券商檔沒有時為 null，並列入 missing"
+    },
+    "buy_price_implied": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "由 (cost_basis − buy_commission) / 股數 反推的平均買價（推算值）"
+    },
+    "realized_pnl": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "已實現損益（元）；closed_lot 為券商數字，一般賣出由 holdings.py 以移動平均成本計算"
+    },
+    "source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "資料來源：手動回報、Kay 回報、匯入:券商庫存明細、匯入:券商已實現損益、匯入:券商股利明細、匯入:富邦對帳單"
+    },
+    "import_key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "匯入去重鍵（穩定 hash）。庫存：inv-sha1(帳戶|代碼|日期|股數|價格|持有成本|同內容第幾列)[:16]；已實現：rlz-sha1(帳戶|代碼|成交日期|股數|價格|投資成本|實現損益|第幾列)；入金：cap-sha1(帳戶|金額)。已存在就不再寫入"
+    },
+    "import_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "匯入來源檔（相對路徑）"
+    },
+    "broker_trade_type": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "券商檔原始「交易類型」，如 現股買入、現買現賣"
+    },
+    "import_raw": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "券商檔原始列（欄名→字串），保留以便日後對帳"
+    },
+    "note": {
+      "type": "string",
+      "description": "補充說明，如 成本與公式差異、推斷依據"
+    },
+    "schema_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "紀錄使用的 schema 版本；v2 起新紀錄填 2，缺值視為 1"
+    },
+    "recorded_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "寫入 journal 的時間（+08:00）；datetime 是決策時間，兩者分開以辨識事後補記。null＝寫入時間未記錄（2026-11-03 第一批股利匯入時的程式缺陷，23 筆；寫入時間約為 2026-11-03 16:50 台北時間）"
+    },
+    "void": {
+      "type": "boolean",
+      "description": "true＝作廢墓碑：必須搭配 corrects 指向被作廢的 id；墓碑本身與被作廢的整條更正鏈都不計入"
+    },
+    "review_of": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "action=檢討 時指向被檢討的紀錄 id；檢討是追加資料，不取代原紀錄"
+    },
+    "market": {
+      "enum": [
+        "上市",
+        "上櫃",
+        "興櫃",
+        null
+      ],
+      "description": "掛牌市場，決定抓 TWSE 或 TPEx 價格；null＝未知"
+    },
+    "regular_plan": {
+      "type": "boolean",
+      "description": "定期定額自動扣款；不是當下主觀決策，情緒／理由統計應排除；手續費用 settings 的 regular_plan_commission"
+    },
+    "decision_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "成交紀錄指向先前的決策紀錄 id（如先觀望後買入），或賣出時指向當初買入的紀錄"
+    },
+    "horizon_days": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "預計持有天數（日曆天）"
+    },
+    "stop_loss_price": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "數字版停損價；文字版 stop_loss 保留"
+    },
+    "take_profit_price": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "數字版停利價；文字版 take_profit 保留"
+    },
+    "ex_date": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "除權息日 YYYY-MM-DD（股利紀錄）；datetime 用發放／入帳日"
+    },
+    "gross_dividend": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "扣款前股利總額（每股股利 × 股數）"
+    },
+    "nhi_premium": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "二代健保補充保費"
+    },
+    "remit_fee": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "股利匯費"
+    },
+    "closed_by": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object",
+        "required": [
+          "sell_id",
+          "shares"
+        ],
+        "properties": {
+          "sell_id": {
+            "type": "string"
+          },
+          "shares": {
+            "type": "number"
+          },
+          "gross": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      },
+      "description": "已平倉部位的買進腿（closed_lot=true 的 買）：配對到哪些已實現賣出紀錄（sell_id 為更正鏈末端 id）、各配多少股與成交金額。holdings.py 不計這些買進（成本已在賣出的 cost_basis）"
+    },
+    "fee_rebate": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "對帳單月折讓中屬於這筆的部分 = floor(對帳單手續費×0.4)；commission 已扣除折讓（實付）"
+    },
+    "settle_date": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "交割日（對帳單）"
+    },
+    "not_in_broker_export": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "true = 對帳單上有、券商庫存／已實現匯出檔都沒有的持有中成交（Kay 經 Jason 確認為真實成交，計入持股）"
+    },
+    "price_confirmation": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "chosen_source": {
+          "type": "string"
+        },
+        "chosen_price": {
+          "type": "number"
+        },
+        "statement_price": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "statement_amount": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "statement_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "statement_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirmed_by": {
+          "type": "string"
+        },
+        "confirmed_at": {
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "required": [
+        "chosen_source",
+        "chosen_price",
+        "confirmed_by"
+      ],
+      "description": "來源之間價格不符、經 Kay 裁定後的確認紀錄（以 corrects 追加完整紀錄、金額不變）。statement_key = 對帳單那筆的 stm- 鍵；匯入程式看到它就視為已解決，永不新增對帳單那筆"
+    },
+    "reason_summary": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "理由摘要（整理自 reason，不加新判斷）"
+    },
+    "reason_source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "理由的來源與時點，例如「Kay 事後回述 2026-11-03（經 Jason）」。有值代表是事後回想、不是下單當下記錄"
+    },
+    "exit_rule_status": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "構想",
+        "已確定",
+        "已執行",
+        "已放棄",
+        null
+      ],
+      "description": "stop_loss／take_profit 出場規則的狀態：構想＝想法、尚未確定"
+    }
+  },
+  "$id": "https://kay.local/stock-journal/schema/v2",
+  "description": "schema v2（2026-11-03）。v2 新增欄位全部可選、向下相容；沒有 schema_version 的舊紀錄視為 v1。",
+  "x-schema-version": 2
+}

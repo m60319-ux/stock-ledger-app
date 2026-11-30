@@ -1,0 +1,13 @@
+{
+  "_note": "拾股靜態版內建預設：只有一般台股費率（手續費 0.1425%、5 折、最低 1 元；證交稅 股票 0.3%／ETF 0.1%／當沖 0.15%）。正式使用時以 Drive 上匯入的 settings.json 為準。",
+  "currency": "TWD",
+  "commission_rate": 0.001425,
+  "commission_discount": 0.5,
+  "min_commission": 1,
+  "min_commission_odd_lot": 1,
+  "tax_rates": {"stock": 0.003, "day_trade": 0.0015, "etf": 0.001},
+  "rounding": "floor",
+  "cost_method": "moving_average",
+  "initial_capital": 0,
+  "accounts": {}
+}

@@ -1,0 +1,32 @@
+{
+  "_note": "示範用假設定",
+  "currency": "TWD",
+  "commission_rate": 0.001425,
+  "commission_discount": 0.6,
+  "min_commission": 20,
+  "min_commission_odd_lot": 1,
+  "tax_rates": {
+    "stock": 0.003,
+    "day_trade": 0.0015,
+    "etf": 0.001
+  },
+  "rounding": "floor",
+  "cost_method": "moving_average",
+  "initial_capital": 900000,
+  "accounts": {
+    "ETF": {
+      "initial_capital": 400000
+    },
+    "富邦": {
+      "initial_capital": 500000
+    }
+  },
+  "broker_account_group": {
+    "label": "示範證券帳戶",
+    "members": [
+      "ETF",
+      "富邦"
+    ],
+    "same_broker_account": true
+  }
+}
