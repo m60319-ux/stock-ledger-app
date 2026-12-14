@@ -18,6 +18,8 @@ export function num(s){if(s==null)return null;s=String(s).replace(/,/g,'').trim(
 // 證交所休市日曆（rwd holidaySchedule）：去掉「開始交易日／最後交易日」這類其實有交易的列
 export function parseHolidays(j){if(!j||j.stat!=='ok'&&j.stat!=='OK'||!Array.isArray(j.data))return null;
  return j.data.filter(r=>/^\d{4}-\d\d-\d\d$/.test(r[0])&&!/開始交易|最後交易/.test(r[1]||'')).map(r=>r[0]).sort();}
+// 收盤判定：13:30 成交的代號占九成以上＝收盤；或連兩次檢查 13:30 的檔數沒再增加（且過半）＝收盤（今天有成交但沒參加收盤集合競價的冷門股不會再更新）
+export function isFinal(after,total,prevAfter=null){if(!total)return false;if(after/total>=0.9)return true;return prevAfter!=null&&after===prevAfter&&after/total>=0.5;}
 export function isTradingDay(date,dow,closed=[]){return dow>=1&&dow<=5&&!closed.includes(date);}
 // mis getStockInfo：z＝最近成交價（'-' 表示這一刻沒有成交）、pz＝前一筆成交價、y＝昨收、t＝時間、d＝日期 YYYYMMDD
 export function parseMis(j){if(!j||j.rtcode!=='0000'||!Array.isArray(j.msgArray))return null;
@@ -79,11 +81,11 @@ async function main(){const args=process.argv.slice(2),arg=(k,d)=>{const i=args.
  if(now.min<OPEN||now.min>LATE&&!manual)return done({wrote:false,message:`台北 ${now.hms} 不在 09:00–13:30 交易時段，不抓`});
  const latest=JSON.parse(fs.readFileSync(listFile,'utf8'));
  const list=Object.entries(latest.c||{}).filter(([s])=>eligibleSymbol(s,omit)).map(([s,v])=>[s,v[2]==='O'?'O':'T']);
- const closing=now.min>=CLOSE-5;let rows,failed,via,final=false;
+ const closing=now.min>=CLOSE-5;let rows,failed,via,final=false,prevAfter=null;
  if(closing){const wait=Date.parse(`${now.date}T13:31:00+08:00`)-Date.now();if(wait>0){console.log(`收盤那一次：等 ${Math.round(wait/1000)} 秒到 13:31（收盤集合競價）`);await sleep(wait);}}
  for(;;){({rows,failed,via}=await fetchQuotes(list,{omit}));now=taipei();
   if(!closing)break;const today=rows.filter(r=>r.d===now.date&&r.price!=null),after=today.filter(r=>(r.t||'')>='13:30:00').length;
-  final=today.length>0&&after/today.length>=0.9;console.log(`收盤檢查：${after}/${today.length} 檔已有 13:30 收盤成交`);
+  final=isFinal(after,today.length,prevAfter);prevAfter=after;console.log(`收盤檢查：${after}/${today.length} 檔已有 13:30 收盤成交`);
   if(final||now.min>=CLOSE+10)break;await sleep(90000);}
  if(!rows.length)return done({wrote:false,message:`盤中報價全部失敗（${failed} 批），不寫`,failed});
  const dates=new Set(rows.map(r=>r.d));if(!dates.has(now.date))return done({wrote:false,message:`報價資料日期 ${[...dates].join(',')} 不是今天 ${now.date}（臨時休市？），不寫`});
