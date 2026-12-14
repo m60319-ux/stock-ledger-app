@@ -31,19 +31,23 @@ function createPriceSource(base,fetchImpl=g.fetch?.bind(g),{intraday=null,pinSto
   const out=[];let y=+from.slice(0,4),m=+from.slice(5,7);const ey=+to.slice(0,4),em=+to.slice(5,7);
   while(y<ey||(y===ey&&m<=em)){const h=await month(`${y}-${String(m).padStart(2,'0')}`);const col=h?.c?.[symbol];if(col)h.d.forEach((d,i)=>{if(col[i]!=null&&d>=from&&d<=to)out.push({date:d,close:col[i]});});m++;if(m>12){m=1;y++;}}
   return out;}
+ const sourceNames=new Map([['cnyes','鉅亨網'],['twse-mis','證交所（備援）'],['cnyes+twse-mis','鉅亨網＋證交所備援']]);
+ const snapSource=s=>{const via=sourceNames.has(s.via)?s.via:'twse-mis';return {via,sourceName:sourceNames.get(via)};};
+ const closeSource='GitHub Action 每日收盤價（證交所／櫃買中心公開資料）';
  const useSnap=(l,s)=>!!s&&(!l||s.date>(l.date||''));
  async function quote(symbol){const [l,s]=await Promise.all([latest(),snapshot()]);
-  if(useSnap(l,s)){const v=s.c[symbol];if(v&&v[0]!=null){const lv=l?.c?.[symbol];return {close:v[0],date:s.date,time:s.time||null,prevClose:v[1]??lv?.[0]??null,prevDate:l?.date||null,source:s.final?'收盤快照':'盤中快照 '+(s.time||''),market:v[2]==='O'?'TPEX':'TWSE',intraday:true,final:!!s.final};}}
+  if(useSnap(l,s)){const v=s.c[symbol];if(v&&v[0]!=null){const lv=l?.c?.[symbol];return {close:v[0],date:s.date,time:s.time||null,prevClose:v[1]??lv?.[0]??null,prevDate:l?.date||null,source:s.final?'收盤快照':'盤中快照 '+(s.time||''),market:v[2]==='O'?'TPEX':'TWSE',intraday:true,final:!!s.final,...snapSource(s)};}}
   const v=l?.c?.[symbol];if(!v||v[0]==null)return null;return {close:v[0],date:l.date,prevClose:v[1]??null,prevDate:v[1]!=null?l.prevDate:null,source:v[2]==='O'?'TPEX':'TWSE'};}
  // 立即更新：丟掉快取重新讀（盤中快照＋收盤價）；不會讓伺服器端多抓一次。
  // opt.intradaySha：「立即更新」經代理抓好後的 intraday 分支 commit → 直接讀那個 commit 的檔案（不受 CDN 快取影響）
  // opt.bustClose：收盤價剛重新部署 → latest.json 加 ?t= 避開瀏覽器快取
  function refresh(opt={}){latestP=null;snapP=null;indexP=null;months.clear();bust=opt.bustClose?'?t='+Date.now():'';
   if(opt.intradaySha&&/^[0-9a-f]{40}$/.test(opt.intradaySha)&&intraday&&/\/intraday\/$/.test(intraday))pinStore?.set?.({base:intraday.replace(/\/intraday\/$/,'/'+opt.intradaySha+'/'),at:Date.now()});}
+ const snapshotStatus=s=>({date:s.date,time:s.time||null,final:!!s.final,at:s.at||null,source:s.source||'證交所基本市況報導（盤中延遲報價）',...snapSource(s)});
  async function status(){const [l,s]=await Promise.all([latest(),snapshot()]);const snap=useSnap(l,s);
-  return {source:'GitHub Action 每日收盤價（證交所／櫃買中心公開資料）',date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l,fetchedAt:fetchedAt?fetchedAt.toISOString():null,
-   active:snap?{kind:'intraday',date:s.date,time:s.time||null,final:!!s.final,at:s.at||null}:l?{kind:'close',date:l.date}:null,
-   intraday:s?{date:s.date,time:s.time||null,final:!!s.final,at:s.at||null,count:Object.keys(s.c).length}:null};}
+  return {source:closeSource,date:l?.date||null,prevDate:l?.prevDate||null,count:l?Object.keys(l.c||{}).length:0,available:!!l,fetchedAt:fetchedAt?fetchedAt.toISOString():null,
+   active:snap?{kind:'intraday',...snapshotStatus(s)}:l?{kind:'close',date:l.date,source:closeSource,via:null}:null,
+   intraday:s?{...snapshotStatus(s),count:Object.keys(s.c).length}:null};}
  return {latest,getCloses,quote,status,refresh,calendar,snapshot,names};
 }
 // ---------- 台股交易時段（台北時間 09:00–13:30，週一到週五，排除休市日）----------

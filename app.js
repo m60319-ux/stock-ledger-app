@@ -224,7 +224,7 @@ function holdings(){
   app.innerHTML = `<section data-page="holdings"><h1 class="sr-only">庫存</h1>${summary}${negativeWarning()}
   ${missing.length ? empty('缺少價格，未計入市值與損益：' + missing.map(p => symText(p.symbol, p.name)).join('、')) : ''}
   <div class="hlist">${ps.map(cardOf).join('') || empty('尚無持股')}</div>
-  <div class="notes"><p>現價取「盤中快照」（交易日 09:00–13:30 每 30 分鐘一份，證交所延遲報價）與「最近收盤價」（證交所／櫃買中心公開資料）中較新的一份，非即時報價；漲跌與今日損益＝現價 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
+  <div class="notes"><p>現價取「盤中快照」（交易日 09:00–13:30 每 30 分鐘一份，鉅亨網延遲報價，證交所備援）與「最近收盤價」（證交所／櫃買中心公開資料）中較新的一份，非即時報價；漲跌與今日損益＝現價 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
 }
 function realizedPage(){
   const rows = filtered(state.ledger.realized).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -275,7 +275,7 @@ function bindBack(target) { const b = app.querySelector('[data-back]'); if (b) b
 function quoteNote(q) {
   if (!q) return '目前沒有現價';
   const d = String(q.date || '').replaceAll('-', '/');
-  return q.intraday ? `現價 ${priceFmt(q.close)}・${q.final ? '今日收盤快照' : '盤中快照'} ${escape(d)} ${escape(q.time || '')}（延遲報價）` : `現價 ${priceFmt(q.close)}・收盤價 ${escape(d)}`;
+  return q.intraday ? `現價 ${priceFmt(q.close)}・${q.final ? '今日收盤快照' : '盤中快照'} ${escape(d)} ${escape(q.time || '')}（延遲報價）・來源 ${escape(q.sourceName)}` : `現價 ${priceFmt(q.close)}・收盤價 ${escape(d)}`;
 }
 async function stock(parts) {
   const account = parts[2], symbol = parts[3];

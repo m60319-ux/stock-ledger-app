@@ -215,7 +215,7 @@ const fmtTaipei=iso=>{if(!iso)return '—';const t=new Date(Date.parse(iso)+8*36
 const ymd=d=>String(d||'').replaceAll('-','/');
 let lastClick=0,refreshing=null;const done=new Set();
 function dataLabel(st){const a=st?.active;if(!a)return '尚無股價資料';
- if(a.kind==='intraday')return a.final?`資料：今日收盤快照 ${ymd(a.date)} ${esc(a.time||'13:30')}（延遲報價；官方收盤價約 14:40 後補上）`:`資料：盤中快照 ${ymd(a.date)} ${esc(a.time||'')}（延遲報價，伺服器每 30 分鐘一份）`;
+ if(a.kind==='intraday')return a.final?`資料：今日收盤快照 ${ymd(a.date)} ${esc(a.time||'13:30')}（延遲報價；官方收盤價約 14:40 後補上）・來源 ${esc(a.sourceName)}`:`資料：盤中快照 ${ymd(a.date)} ${esc(a.time||'')}（延遲報價，伺服器每 30 分鐘一份）・來源 ${esc(a.sourceName)}`;
  return `資料：收盤價 ${ymd(a.date)}（證交所／櫃買中心）`;}
 async function refreshPrices(opt){const sess=g.LedgerSession;if(!sess)return null;if(refreshing)return refreshing;
  refreshing=(async()=>{const {backend}=sess;backend.prices.refresh(opt||{});const st=await backend.prices.status();backend.invalidate();await g.ledgerReload();return st;})();

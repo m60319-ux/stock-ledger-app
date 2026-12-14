@@ -1,4 +1,4 @@
-# 拾股盤中快照：交易日台北 09:00–13:30 每 30 分鐘抓全市場盤中成交價（延遲報價），寫到「intraday」分支的 quotes.json。
+# 拾股盤中快照：交易日台北 09:00–13:30 每 30 分鐘抓全市場盤中成交價（鉅亨網延遲報價，缺漏時由證交所基本市況報導備援），寫到「intraday」分支的 quotes.json。
 # 只推送到 intraday 分支，不推 main、不重新部署 GitHub Pages（Pages 只在 main 有推送時部署）。網站從
 # raw.githubusercontent.com/<owner>/<repo>/intraday/quotes.json 讀取（CDN 快取約 5 分鐘）。
 # GitHub 排程是「盡力而為」：常延遲 5–30 分鐘，偶爾整次跳過。週末、休市日、時段外，腳本會直接結束不抓。
