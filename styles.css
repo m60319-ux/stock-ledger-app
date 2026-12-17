@@ -168,6 +168,16 @@ body.book-daytrade .cash-card{border-color:#1f4e79}
 .cash-card .cc-side{display:flex;flex-direction:column;align-items:flex-end;font-size:13px;color:#555;gap:2px}
 .cash-card .cc-note{grid-column:1/-1;color:#666;font-size:12.5px}
 .shared-tag{display:inline-block;font-size:11px;color:#666;background:#eee;border-radius:4px;padding:0 4px;margin-left:2px;font-weight:400}
+/* IVY-7：已實現依股票分組 */
+.rz-tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0}
+.rz-tools label{display:inline-flex;align-items:center;gap:6px;font-size:14px;color:#444}
+.rz-tools select{min-height:36px;border:1px solid #ccc;border-radius:8px;padding:4px 8px;font-size:15px;background:#fff}
+.rz-card{display:block;text-decoration:none;color:inherit}
+.rz-card .hhead{align-items:center}
+.rz-card .rz-last{margin-left:auto;font-size:13px;white-space:nowrap}
+.rz-chev{color:#999;font-size:22px;line-height:1;margin-left:6px}
+.rz-back{margin:6px 0}
+.rz-title{margin:6px 0 8px}
 
 /* 靜態版（GitHub Pages）專用 */
 .static-screen{max-width:560px;margin:8px auto}.static-screen h1{font-size:22px;margin:6px 0 10px}

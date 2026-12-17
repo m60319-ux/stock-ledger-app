@@ -244,14 +244,50 @@ function holdings(){
   <div class="hlist">${ps.map(cardOf).join('') || empty('尚無持股')}</div>
   <div class="notes"><p>現價取「盤中快照」（交易日 09:00–13:30 每 30 分鐘一份，鉅亨網延遲報價，證交所備援）與「最近收盤價」（證交所／櫃買中心公開資料）中較新的一份，非即時報價；漲跌與今日損益＝現價 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
 }
+// 已實現（IVY-7）：預設依股票分組，一檔一張卡（名稱為主），顯示該股已實現損益合計、報酬率、筆數；
+// 排序預設「最近賣出日期」新到舊，可改「損益絕對值」大到小。點一檔進入該股明細（#/realized/<帳戶>/<代號>），列出每一筆已實現交易（與舊版相同的每筆內容）。
+// 整體合計不變；年度篩選取代舊版的年度分段標題；頂部帳戶（分類）篩選照舊。
+const rzState = {sort: 'recent', year: 'all'};
+function rzGroups(rows) {
+  const m = new Map();
+  for (const r of rows) { const k = r.account + '|' + r.symbol; if (!m.has(k)) m.set(k, {account: r.account, symbol: r.symbol, name: r.name, rows: [], pnl: 0, cost: 0, net: 0, last: ''});
+    const g = m.get(k); g.rows.push(r); g.pnl += r.pnl; g.cost += r.cost || 0; g.net += r.net || 0; if (String(r.date) > g.last) g.last = String(r.date); if (!g.name && r.name) g.name = r.name; }
+  const list = [...m.values()];
+  if (rzState.sort === 'pnl') list.sort((x, y) => Math.abs(y.pnl) - Math.abs(x.pnl) || y.last.localeCompare(x.last));
+  else list.sort((x, y) => y.last.localeCompare(x.last) || Math.abs(y.pnl) - Math.abs(x.pnl));
+  return list;
+}
 function realizedPage(){
-  const rows = filtered(state.ledger.realized).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const allRows = filtered(state.ledger.realized).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const years = [...new Set(allRows.map(r => r.date.slice(0, 4)))].sort().reverse();
+  if (rzState.year !== 'all' && !years.includes(rzState.year)) rzState.year = 'all';
+  const rows = rzState.year === 'all' ? allRows : allRows.filter(r => r.date.startsWith(rzState.year));
   const total = sum(rows, r => r.pnl), cost = sum(rows, r => r.cost), wins = rows.filter(r => r.pnl > 0).length;
-  const years = [...new Set(rows.map(r => r.date.slice(0, 4)))];
+  const groups = rzGroups(rows);
+  const card = g => `<a class="rcard rz-card" href="#/realized/${enc(g.account)}/${enc(g.symbol)}">
+    <div class="hhead"><span class="hname">${sym(g.symbol, g.name)}${state.account === 'all' && !isDayBook() ? `<small class="tag">${escape(g.account)}</small>` : ''}</span><span class="muted rz-last">最近賣出 ${escape(g.last.replaceAll('-', '/'))}</span><span class="rz-chev" aria-hidden="true">›</span></div>
+    <div class="hgrid rz-grid"><span class="hl">已實現損益</span><span class="hl">報酬率</span><span class="hl">筆數</span><span class="hv big ${tone(g.pnl)}">${sInt(g.pnl)}</span><span class="hv">${sPct(g.cost ? g.pnl / g.cost : null)}</span><span class="hv">${int(g.rows.length)} <small>筆</small></span></div></a>`;
   app.innerHTML = `<section data-page="realized"><h1 class="sr-only">已實現</h1>
   <div class="hero tiles three">${tile('已實現損益', sInt(total))}${tile('報酬率', sPct(cost ? total / cost : null), '÷ 賣出部位成本')}${tile('筆數', `${int(rows.length)} <small>賺 ${wins}・賠 ${rows.filter(r => r.pnl < 0).length}</small>`)}</div>
-  ${years.map(y => { const ys = rows.filter(r => r.date.startsWith(y)); return `<h2 class="yearhead">${escape(y)} <span>${sInt(sum(ys, r => r.pnl))}</span></h2><div class="hlist">${ys.map(r => `<div class="rcard"><div class="hhead"><span class="hname">${sym(r.symbol, r.name)}${state.account === 'all' ? `<small class="tag">${escape(r.account)}</small>` : ''}</span><span class="muted">${escape(r.date.slice(5).replace('-', '/'))}</span><span class="big ${tone(r.pnl)}">${int(r.pnl)}</span></div><div class="hgrid"><span class="hl">賣出淨收</span><span class="hl">成本</span><span class="hl">報酬率</span><span class="hv">${int(r.net)}</span><span class="hv">${int(r.cost)}</span><span class="hv">${sPct(r.cost ? r.pnl / r.cost : null)}</span></div></div>`).join('')}</div>`; }).join('') || empty('尚無已實現紀錄')}
-  <div class="notes"><p>損益＝賣出淨收（扣手續費與證交稅）− 移動平均成本；匯入的已平倉批次以券商檔的成本與損益為準。</p></div></section>`;
+  <div class="rz-tools"><label>年度 <select id="rz-year" aria-label="年度"><option value="all">全部</option>${years.map(y => `<option value="${escape(y)}" ${y === rzState.year ? 'selected' : ''}>${escape(y)}</option>`).join('')}</select></label>
+   <label>排序 <select id="rz-sort" aria-label="排序"><option value="recent" ${rzState.sort === 'recent' ? 'selected' : ''}>最近賣出日期</option><option value="pnl" ${rzState.sort === 'pnl' ? 'selected' : ''}>損益金額（絕對值）</option></select></label>
+   <span class="muted">${int(groups.length)} 檔</span></div>
+  <div class="hlist rz-list">${groups.map(card).join('') || empty('尚無已實現紀錄')}</div>
+  <div class="notes"><p>依股票分組，預設依最近賣出日期新到舊。每檔報酬率＝該股已實現損益合計 ÷ 該股賣出部位成本合計（成本含買進手續費；損益＝賣出淨收扣手續費與證交稅 − 移動平均成本）。點一檔可看每一筆已實現交易。</p><p>損益＝賣出淨收（扣手續費與證交稅）− 移動平均成本；匯入的已平倉批次以券商檔的成本與損益為準。</p></div></section>`;
+  app.querySelector('#rz-year').onchange = e => { rzState.year = e.target.value; realizedPage(); };
+  app.querySelector('#rz-sort').onchange = e => { rzState.sort = e.target.value; realizedPage(); };
+}
+// 明細：某一檔（某分類）的每一筆已實現交易
+function realizedDetail(account, symbol){
+  const rows = filtered(state.ledger.realized).filter(r => r.account === account && r.symbol === symbol && (rzState.year === 'all' || r.date.startsWith(rzState.year))).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const pnl = sum(rows, r => r.pnl), cost = sum(rows, r => r.cost), net = sum(rows, r => r.net);
+  const name = symText(symbol, rows.find(r => r.name)?.name);
+  app.innerHTML = `<section data-page="realized" class="rz-detail"><div class="rz-back"><a class="button" href="#/realized">‹ 返回已實現（依股票）</a></div>
+   <h2 class="rz-title">${escape(name)}${!isDayBook() ? ` <small class="tag">${escape(account)}</small>` : ''}${rzState.year !== 'all' ? ` <small class="muted">${escape(rzState.year)} 年</small>` : ''}</h2>
+   <div class="hero tiles three">${tile('已實現損益', sInt(pnl))}${tile('報酬率', sPct(cost ? pnl / cost : null), '÷ 賣出部位成本')}${tile('筆數', int(rows.length))}</div>
+   <div class="hlist">${rows.map(r => `<div class="rcard"><div class="hhead"><span class="hname">${escape(r.date)}</span><span class="muted">${r.closed_lot ? '券商已平倉批次' : ''}</span><span class="big ${tone(r.pnl)}">${int(r.pnl)}</span></div><div class="hgrid"><span class="hl">賣出淨收</span><span class="hl">成本</span><span class="hl">報酬率</span><span class="hv">${int(r.net)}</span><span class="hv">${int(r.cost)}</span><span class="hv">${sPct(r.cost ? r.pnl / r.cost : null)}</span></div></div>`).join('') || empty('這一檔沒有已實現紀錄')}</div>
+   <p class="muted">合計：賣出淨收 ${int(net)}、成本 ${int(cost)}。</p>
+   <div class="notes"><p>損益＝賣出淨收（扣手續費與證交稅）− 移動平均成本；匯入的已平倉批次以券商檔的成本與損益為準。</p></div></section>`;
 }
 function dividendsPage(){
   const rows = counted(filtered(state.entries)).filter(e => e.executed === true && ['現金股利', '股票股利'].includes(e.action)).sort((a, b) => String(b.datetime).localeCompare(String(a.datetime)));
@@ -576,7 +612,7 @@ async function render(){
  const tab=page==='more'?'more':TRADE_PAGES.includes(page)?'history':page==='stock'?'holdings':page;
  document.querySelectorAll('[data-tab]').forEach(a=>{if(a.dataset.tab===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
  app.innerHTML=`<section data-page="${escape(routes.some(r=>r.startsWith('#/'+page))?page:'overview')}"><p>正在載入…</p></section>`;
- try{switch(page){case'overview':await overview();break;case'new':newEntry(new URLSearchParams(search));break;case'holdings':holdings();break;case'stock':await stock(parts);break;case'history':await history(new URLSearchParams(search));break;case'analysis':await analysis();break;case'reconcile':await reconcilePage();break;case'more':await more();break;case'realized':realizedPage();break;case'dividends':dividendsPage();break;default:await overview();}if(TRADE_PAGES.includes(page)&&version===renderVersion)app.querySelector('section')?.insertAdjacentHTML('afterbegin',subnav(page));if(version===renderVersion)window.LedgerHooks?.afterRender?.(page,app);}catch(e){app.innerHTML=`<section data-page="${escape(page)}"><h1>無法載入頁面</h1><div class="warning">${escape(e.message)}</div><button id="retry">重新載入</button></section>`;document.querySelector('#retry').onclick=()=>load();}finally{if(version===renderVersion)document.body.dataset.ready='1';}
+ try{switch(page){case'overview':await overview();break;case'new':newEntry(new URLSearchParams(search));break;case'holdings':holdings();break;case'stock':await stock(parts);break;case'history':await history(new URLSearchParams(search));break;case'analysis':await analysis();break;case'reconcile':await reconcilePage();break;case'more':await more();break;case'realized':if(parts[2]&&parts[3])realizedDetail(parts[2],parts[3]);else realizedPage();break;case'dividends':dividendsPage();break;default:await overview();}if(TRADE_PAGES.includes(page)&&version===renderVersion)app.querySelector('section')?.insertAdjacentHTML('afterbegin',subnav(page));if(version===renderVersion)window.LedgerHooks?.afterRender?.(page,app);}catch(e){app.innerHTML=`<section data-page="${escape(page)}"><h1>無法載入頁面</h1><div class="warning">${escape(e.message)}</div><button id="retry">重新載入</button></section>`;document.querySelector('#retry').onclick=()=>load();}finally{if(version===renderVersion)document.body.dataset.ready='1';}
 }
 
 // ---------- iCloud 儲存狀態：斷線或登入過期時跳出阻擋視窗，登入完成前不能記帳 ----------
