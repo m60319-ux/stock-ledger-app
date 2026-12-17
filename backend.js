@@ -56,11 +56,13 @@ const OPEN=9*60,CLOSE=13*60+30;
 function isTradingDay(date,dow,closed=[]){return dow>=1&&dow<=5&&!(closed||[]).includes(date);}
 // 自動更新的時間點（台北時間，分鐘）：Action 排程在 :00／:30 開跑、約 1–5 分鐘寫好檔案，所以網頁在 +5 分鐘讀；
 // 13:30 那一次要等收盤集合競價撮合完成（Action 等到 13:31 之後才抓），網頁在 13:40 讀這份收盤快照。
-const REFRESH_MODES={'30':'盤中每 30 分鐘','60':'盤中每 1 小時','close':'只在收盤後更新一次（13:30 收盤快照）','off':'不自動更新（只用「立即更新」）'};
-function refreshSlots(mode){const s=[];if(mode==='30')for(let m=OPEN;m<CLOSE;m+=30)s.push(m+5);else if(mode==='60')for(let m=OPEN;m<CLOSE;m+=60)s.push(m+5);if(mode in REFRESH_MODES&&mode!=='off')s.push(CLOSE+10);return s;}
+const REFRESH_MODES={'5':'盤中每 5 分鐘','30':'盤中每 30 分鐘','60':'盤中每 1 小時','close':'只在收盤後更新一次（13:30 收盤快照）','off':'不自動更新（只用「立即更新」）'};
+function refreshSlots(mode){const s=[];if(mode==='5')for(let m=OPEN;m<CLOSE;m+=5)s.push(m+5);else if(mode==='30')for(let m=OPEN;m<CLOSE;m+=30)s.push(m+5);else if(mode==='60')for(let m=OPEN;m<CLOSE;m+=60)s.push(m+5);if(mode in REFRESH_MODES&&mode!=='off')s.push(CLOSE+10);return s;}
 // 回傳現在該觸發的時間點（分鐘）或 null。done：已觸發過的 key 集合（`日期 分鐘`）。每個時間點只在 20 分鐘內有效，避免晚開網頁時補跑舊的。
 function dueSlot(mode,now,closed,done){const t=taipeiParts(now);if(!isTradingDay(t.date,t.dow,closed))return null;
- for(const m of refreshSlots(mode).slice().reverse()){if(t.min>=m&&t.min<m+20){const k=t.date+' '+m;return done&&done.has(k)?null:{key:k,min:m};}}return null;}
+ // 每個時間點的有效期間：原本 20 分鐘；每 5 分鐘模式縮為 5 分鐘，避免舊的時間點在下一個之後仍被補跑。
+ const win=mode==='5'?5:20;
+ for(const m of refreshSlots(mode).slice().reverse()){if(t.min>=m&&t.min<m+win){const k=t.date+' '+m;return done&&done.has(k)?null:{key:k,min:m};}}return null;}
 function closedDates(cal){if(!cal)return [];return Object.values(cal.closed||{}).flat().filter(x=>/^\d{4}-\d\d-\d\d$/.test(x));}
 // ---------- 收件匣合併（Owen 等外部寫入者）----------
 // 外部寫入者只追加到自己的收件匣檔（例：inbox-owen.jsonl），網站載入時依 id 冪等合併進帳本：
