@@ -8,6 +8,11 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const LS=g.localStorage;
 // 「立即更新」剛抓好的快照固定網址（15 分鐘內有效，只是網址，不含資料）
 const pinStore={get(){try{return JSON.parse(LS.getItem('ledger.pricePin')||'null');}catch{return null;}},set(v){try{LS.setItem('ledger.pricePin',JSON.stringify(v));}catch{}}};
+// ---------- 帳本切換（IVY-6）：main＝波段／長期（原本的帳本），daytrade＝當沖獨立帳本 ----------
+const bookParam=new URLSearchParams(location.search).get('book');
+const currentBook=()=>bookParam==='daytrade'||bookParam==='main'?bookParam:(LS.getItem('ledger.book')==='daytrade'?'daytrade':'main');
+const BOOK_LABEL={main:'波段／長期',daytrade:'當沖'};
+let books=null;// {main:{store,backend}, daytrade:{store,backend}|null, kind, createDaytrade}
 const demoParam=new URLSearchParams(location.search).get('demo');
 const demo=demoParam!=null&&demoParam!=='import'&&demoParam!=='picker',demoPicker=demoParam==='picker',demoImport=demoParam==='import'||demoPicker;
 // Google Picker 官方不支援手機瀏覽器
@@ -22,7 +27,15 @@ const screen=(page,html)=>{document.body.removeAttribute('data-ready');document.
 const fetchJSON=async url=>{const r=await fetch(url,{cache:'no-cache'});if(!r.ok)throw new Error('讀取失敗：'+url);return r.json();};
 const fetchText=async url=>{const r=await fetch(url,{cache:'no-cache'});if(!r.ok)throw new Error('讀取失敗：'+url);return r.text();};
 async function defaults(){const [settings,schema,template,vocab]=await Promise.all(['settings','schema','template','vocab'].map(n=>fetchJSON(`./defaults/${n}.json`)));return {settings,schema,template,vocab};}
-function start(backend,store){document.body.classList.remove('gate');g.LedgerBackend=backend;g.LedgerSession={backend,store};document.body.classList.add('static',store.kind==='demo'?'demo':'drive');
+function start(backend,store){document.body.classList.remove('gate');
+ // 選擇要顯示的帳本：上次選的（這台裝置記住）或網址 ?book=
+ const want=currentBook();const useDay=want==='daytrade'&&books?.daytrade;
+ if(want==='daytrade'&&!books?.daytrade)LS.setItem('ledger.book','main');
+ if(useDay){backend=books.daytrade.backend;store=books.daytrade.store;}
+ g.LedgerBackend=backend;g.LedgerSession={backend,store,book:useDay?'daytrade':'main'};document.body.classList.add('static',store.kind==='demo'?'demo':'drive');
+ document.body.classList.toggle('book-daytrade',!!useDay);
+ if(useDay){try{sessionStorage.setItem('account','all');}catch{}}mountSwitcher();applyBookChrome();
+ if(useDay)document.querySelector('.demo-banner.daytrade-banner')?.remove();
  if(store.kind==='demo'&&!document.querySelector('.demo-banner'))document.querySelector('header').insertAdjacentHTML('afterend','<div class="demo-banner">示範模式：全部是假資料，寫入只留在這個分頁，重新整理就還原。</div>');
  if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();mergeOnStart(backend,store);startPriceTimer();}
 // 啟動時合併 Owen 收件匣（冪等：同 id 不會重複寫入）；有合併、衝突或壞行時在畫面上方提示
@@ -42,7 +55,13 @@ async function mergeOnStart(backend,store){const msgs=[];let warn=false,reload=f
 // ---------- 示範模式 ----------
 async function startDemo(){const d=await defaults(),[journalText,settings,app,inboxText]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchJSON('./demo/settings.json'),fetchJSON('./demo/app-settings.json'),fetchText('./demo/inbox-owen.ndjson').catch(()=>null)]);
  const store=S().createMemoryStore({journalText,settings,schema:d.schema,template:d.template,vocab:d.vocab,appSettings:app,inboxText});
- start(S().createBackend({store,prices:S().createPriceSource('./demo/prices/',undefined,{intraday:'./demo/prices/intraday/'}),now:()=>new Date()}),store);}
+ const prices=S().createPriceSource('./demo/prices/',undefined,{intraday:'./demo/prices/intraday/'});
+ const [dtJournal,dtInbox]=await Promise.all([fetchText('./demo/daytrade-journal.ndjson'),fetchText('./demo/owen-daytrade-inbox.ndjson').catch(()=>null)]);
+ const dtStore=S().createMemoryStore({journalText:dtJournal,settings:(()=>{const x={...settings,accounts:{當沖:{initial_capital:300000}},initial_capital:300000};delete x.broker_account_group;return x;})(),schema:d.schema,template:d.template,vocab:d.vocab,appSettings:{excluded:[],ledger:'daytrade',daytradeCapital:300000},label:'示範模式（假資料・當沖帳本）'});
+ dtStore.fileName='daytrade-journal.jsonl';
+ books={kind:'demo',main:{store,backend:S().createBackend({store,prices,now:()=>new Date(),ledgerCheck:'main'})},daytrade:{store:dtStore,backend:S().createBackend({store:dtStore,prices,now:()=>new Date(),ledgerCheck:'daytrade'})}};
+ books.daytrade.demoInbox=dtInbox;
+ start(books.main.backend,store);}
 // ---------- 設定畫面 ----------
 function setupScreen(msg=''){screen('setup',`<h1>拾股・第一次設定</h1>
  <p>拾股的帳本放在你自己的 Google Drive。要先在 Google Cloud 建立一個「OAuth 用戶端 ID」（網頁應用程式），再貼到下面。用戶端 ID 不是密碼，可以公開。</p>
@@ -66,8 +85,15 @@ let drive=null;
 async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,onAuthError:()=>{token=null;}});g.__ledgerDrive=drive;screen('loading','<p>正在尋找 Google Drive 上的拾股帳本…</p>');
  const {ids,duplicates}=await S().discover(drive);
  if(!ids.journal)return importScreen();
- const store=S().createDriveStore({drive,ids,defaults:await defaults(),storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
- start(S().createBackend({store,prices:S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null,pinStore})}),store);
+ const defs=await defaults();
+ const store=S().createDriveStore({drive,ids,defaults:defs,storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
+ const prices=S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null,pinStore});
+ books={kind:demoImport?'demo-import':'drive',drive,ids,defs,main:{store,backend:S().createBackend({store,prices,now:()=>new Date(),ledgerCheck:'main'})},daytrade:null};
+ const dtIds=S().daytradeIds(ids);
+ if(dtIds){const ds=S().createDriveStore({drive,ids:dtIds,defaults:defs,storage:demoImport?null:LS,backupPrefix:'daytrade-'});ds.fileName='daytrade-journal.jsonl';ds.label=(demoImport?'示範匯入（假的 Drive）・':'Google Drive')+'當沖帳本';
+  books.daytrade={store:ds,backend:S().createBackend({store:ds,prices,now:()=>new Date(),ledgerCheck:'daytrade'})};}
+ books.createDaytrade=async capital=>{const base=(await store.load()).settings;const r=await S().createDaytradeLedger(drive,ids,{capital,baseSettings:base});books.ids=r.ids;location.hash='#/overview';LS.setItem('ledger.book','daytrade');location.reload();};
+ start(books.main.backend,store);
  if(duplicates.length)setTimeout(()=>alert('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。'),50);}
 // 載入 Google Picker（apis.google.com/js/api.js）
 function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
@@ -126,11 +152,12 @@ const fmtTpe=iso=>{if(!iso)return '—';const t=new Date(Date.parse(iso)+8*3600e
 // 「代號 名稱」每行一筆（例：1234 某某股票），代號轉大寫
 const parseExLines=text=>String(text||'').split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{const [symbol,...rest]=l.split(/\s+/);return {symbol:symbol.toUpperCase(),name:rest.join(' ')||null,reason:null};}).filter(x=>/^[0-9A-Z]{4,6}$/.test(x.symbol));
 let demoDrive=null,lastImportHtml='';
-async function demoPickDrive(){if(demoDrive)return demoDrive;demoDrive=S().createMemoryDrive();const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=demoDrive.addUserFile('拾股交接','',null);demoDrive.files.get(folder.id).folder=true;demoDrive.addUserFile('journal-示範.jsonl',j,folder.id);demoDrive.addUserFile('settings-示範.json',st,folder.id);demoDrive.addUserFile('owen-inbox.jsonl',await fetchText('./demo/owen-inbox.ndjson'),folder.id);return demoDrive;}
+async function demoPickDrive(){if(demoDrive)return demoDrive;demoDrive=S().createMemoryDrive();const [j,st]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchText('./demo/settings.json')]);const folder=demoDrive.addUserFile('拾股交接','',null);demoDrive.files.get(folder.id).folder=true;demoDrive.addUserFile('journal-示範.jsonl',j,folder.id);demoDrive.addUserFile('settings-示範.json',st,folder.id);demoDrive.addUserFile('owen-inbox.jsonl',await fetchText('./demo/owen-inbox.ndjson'),folder.id);demoDrive.addUserFile('owen-daytrade-inbox.jsonl',await fetchText('./demo/owen-daytrade-inbox.ndjson'),folder.id);return demoDrive;}
 async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;const {backend,store}=sess,inboxId=store.ids?.[S().INBOX]||(store.loadInbox&&store.kind==='demo'?'示範':null),snap=await backend.snapshot(),list=[...snap.ex.values()],status=await backend.api('/api/prices/status');
  const info=store.info?await store.info().catch(()=>null):null,isDemo=store.kind==='demo',lines=snap.loaded.entries.length;
- root.innerHTML=`<section data-page="more"><h1>更多・設定</h1>
+ root.innerHTML=`<section data-page="more"><h1>更多・設定</h1>${books?`<p class="book-now">目前帳本：<b>${esc(BOOK_LABEL[g.LedgerSession?.book||'main'])}</b>（下面的匯入、不計入清單、Owen 收件匣與匯出都是這個帳本的）</p>`:''}
  <h2>Google 帳號</h2><div class="card">${isDemo?'<p>示範模式（假資料，沒有登入 Google）。</p><p><a class="button" href="./">離開示範模式，以 Google 登入</a></p>':`<p>已以 Google 登入${info?.email?'：<b>'+esc(info.email)+'</b>':''}</p><div class="actions"><button id="signout">登出 Google</button></div>`}</div>
+ ${await daytradeSection()}
  <h2 id="import">匯入到 Google Drive（從 Google Drive 選檔案）</h2><div class="card">
  <p><b>${isDemo?'示範帳本':'已匯入：'+esc(fmtTpe(info?.journal?.createdTime))}，${lines} 行</b>${snap.loaded.errors.length?'，壞行 '+snap.loaded.errors.length:''}</p>
  <p class="muted">${esc(store.label)}${store.kind==='drive'?'：我的雲端硬碟／拾股／journal.jsonl（每天第一次寫入前自動備份到「拾股備份」）':''}</p>
@@ -145,7 +172,7 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  ${Object.entries(S().REFRESH_MODES).map(([k,t])=>`<label><input type="radio" name="freq" value="${k}" ${k===refreshMode(snap)?'checked':''}> ${esc(t)}</label>`).join('')}
  <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」${relayOn()?'會請伺服器馬上抓一次（盤中＝最新報價，收盤後＝今天收盤價；每 2 分鐘最多一次，約 1–3 分鐘完成）':'目前只能讀到最新已發布的那一份（直接抓價的代理尚未設定）'}。</p><p role="status" class="form-status" id="freq-status"></p></form>
  <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>${status.intraday?`<p>盤中快照：${esc(status.intraday.date)} ${esc(status.intraday.time||'')}${status.intraday.final?'（收盤）':''}，共 ${status.intraday.count} 檔。</p>`:'<p class="muted">盤中快照：尚無資料。</p>'}
- <h2 id="owen">Owen 收件匣</h2>
+ <h2 id="owen">Owen 收件匣${g.LedgerSession?.book==='daytrade'?'（當沖帳本）':'（波段／長期帳本）'}</h2>${g.LedgerSession?.book==='daytrade'?'<p class="muted">當沖帳本的收件匣是 Owen 另外建立的「拾股交接／owen-daytrade-inbox.jsonl」，每一行要有 <code>"ledger":"daytrade"</code>。沒有這個標記的行不會合併。</p>':'<p class="muted">這裡連結的是波段／長期帳本的收件匣（owen-inbox.jsonl）。當沖的收件匣請先切換到「當沖」帳本再連結。</p>'}
  <div class="card"><p class="muted">Owen 用他自己的 Google Drive 工具建立一個純文字收件匣（例如「拾股交接／owen-inbox.jsonl」），每次整檔重寫：保留舊的每一行、新紀錄加在最後。你在這裡選一次那個檔案，之後網站每次開啟都會讀它，依 id 合併進帳本（同 id 相同略過、內容不同列為衝突不合併、import_key 重複略過、壞行列出行號）。網站只讀這個檔案，不會修改或刪除。</p>
  <div id="linked-list">${linkedHtml(await backend.linkedConf(),backend.linkedStatus)}</div>
  <div class="actions"><button type="button" class="primary" id="link-owen">連結 Owen 收件匣（從 Google Drive 選檔案）</button></div><p role="status" class="form-status" id="link-status"></p></div>
@@ -185,6 +212,9 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  root.querySelector('#delta-file').onchange=async e=>{const f=e.target.files[0];if(!f)return;ms.textContent='合併中…';try{const {text}=S().decodeExact(new Uint8Array(await f.arrayBuffer()));const r=await backend.mergeText(text,f.name);show(r);ms.textContent='完成';if(r.merged.length)await g.ledgerReload();}catch(err){ms.textContent=err.message;}};
  const ls=root.querySelector('#link-status'),drvFor=async()=>isDemo?await demoPickDrive():g.__ledgerDrive;
  async function linkPicked(docs,replace){const d=docs.find(x=>/\.(jsonl|ndjson|txt)$/i.test(x.name||''))||docs[0];if(!d)return;
+  {const isDay=g.LedgerSession?.book==='daytrade',dayName=/daytrade|當沖/i.test(d.name||'');
+   if(isDay&&!dayName&&!confirm(`「${d.name}」看起來不是當沖收件匣（檔名沒有 daytrade）。仍要連結到當沖帳本嗎？`))return;
+   if(!isDay&&dayName&&!confirm(`「${d.name}」看起來是當沖收件匣。目前是波段／長期帳本，仍要連結嗎？（當沖紀錄即使連結也不會合併進波段帳本）`))return;}
   if(isDemo){const drv=await demoPickDrive();store.addLinked(d.id,d.name,await drv.download(d.id));}
   if(replace&&replace!==d.id)await backend.unlinkInbox(replace);
   await backend.linkInbox(d.id,d.name);ls.textContent='已連結，讀取中…';const res=(await backend.mergeLinked()).find(x=>x.id===d.id);
@@ -195,6 +225,7 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
    else if(b.dataset.act==='relink'){const docs=await pickFromDrive(await drvFor(),isDemo,{fileIds:[id],title:'請重新選一次 Owen 收件匣'});if(docs.length)await linkPicked(docs,id);}
    else if(b.dataset.act==='read'){const res=(await backend.mergeLinked()).find(x=>x.id===id);ls.textContent=res?.ok?`「${res.name}」：${fmtMerge(res.report)}。`:`讀取失敗：${res?.error||''}`;if(res?.report?.merged.length)await g.ledgerReload();else root.querySelector('#linked-list').innerHTML=linkedHtml(await backend.linkedConf(),backend.linkedStatus);}}
   catch(err){ls.textContent=err.message;}finally{b.disabled=false;}};
+ bindDaytrade(root);if(location.hash.includes('focus=daytrade'))root.querySelector('#daytrade')?.scrollIntoView();
  if(location.hash.includes('focus=owen'))root.querySelector('#owen')?.scrollIntoView();
  if(location.hash.includes('focus=excluded'))root.querySelector('#excluded')?.scrollIntoView();
  root.querySelector('#freq-form').onchange=async e=>{const st=root.querySelector('#freq-status');st.textContent='儲存中…';try{await backend.saveAppSettingsPatch({priceRefresh:e.target.value});st.textContent='已儲存：'+S().REFRESH_MODES[e.target.value];}catch(err){st.textContent=err.message;}};
@@ -207,6 +238,48 @@ const linkedHtml=(conf,status)=>{if(!conf.ids.length)return '<p>尚未連結 Owe
 const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`)].map(t=>`<div class="warning">${t}</div>`).join('')}`;
 const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value="${esc(x.symbol||'')}" autocomplete="off"></label><label>名稱<input name="name" value="${esc(x.name||'')}"></label><label>原因<input name="reason" value="${esc(x.reason||'')}"></label><button type="button" data-ex-del>移除</button></div>`;
 g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});if(page==='holdings'||page==='overview')priceBar(root).catch(()=>{});}};
+// ---------- 帳本切換列（IVY-6）----------
+function mountSwitcher(){if(!books||document.querySelector('.book-switch'))return;const hdr=document.querySelector('header');if(!hdr)return;
+ const bar=document.createElement('div');bar.className='book-switch';bar.setAttribute('role','tablist');bar.setAttribute('aria-label','帳本');
+ bar.innerHTML=`<span class="bs-label">帳本</span><button type="button" role="tab" data-book="main">波段／長期</button><button type="button" role="tab" data-book="daytrade">當沖</button>`;
+ hdr.after(bar);
+ bar.onclick=e=>{const b=e.target.closest('button[data-book]');if(!b)return;const k=b.dataset.book;if(k===g.LedgerSession?.book)return;
+  if(bookParam){const u=new URL(location.href);u.searchParams.delete('book');history.replaceState(null,'',u.pathname+u.search+location.hash);}
+  if(k==='daytrade'&&!books.daytrade){LS.setItem('ledger.book','daytrade-setup');location.hash='#/more?focus=daytrade';showDaytradeSetup();return;}
+  LS.setItem('ledger.book',k);try{sessionStorage.setItem('account','all');}catch{}
+  location.hash='#/holdings';location.reload();};}
+function applyBookChrome(){const cur=g.LedgerSession?.book||'main';document.querySelectorAll('.book-switch button[data-book]').forEach(b=>{const on=b.dataset.book===cur;b.setAttribute('aria-selected',on?'true':'false');b.classList.toggle('on',on);if(b.dataset.book==='daytrade'&&books&&!books.daytrade)b.classList.add('unset');});
+ const sel=document.querySelector('#account');if(sel&&cur==='daytrade'){sel.innerHTML='<option value="all">當沖</option>';sel.value='all';sel.disabled=true;}}
+function showDaytradeSetup(){const root=document.querySelector('#app');if(root&&location.hash.startsWith('#/more'))decorateMore(root).catch(()=>{});}
+const intc=n=>n==null||!Number.isFinite(+n)?'—':Math.round(+n).toLocaleString('en-US');
+async function daytradeSection(){if(!books)return '';
+ const cur=g.LedgerSession?.book||'main';
+ if(!books.daytrade){const demoNote=books.kind==='drive'||books.kind==='demo-import'?'':`<p class="muted">示範模式：按下面的按鈕會在這個分頁建立一個空白的示範當沖帳本。</p>`;
+  return `<h2 id="daytrade">當沖獨立帳本</h2><div class="card"><p>當沖可以另外記在一個<b>獨立的當沖帳本</b>：自己的紀錄、庫存、現金與損益統計，和波段／長期帳本完全分開。</p>${demoNote}
+  <form id="dt-create" class="grid"><label>當沖起始資金（元）<input name="capital" type="number" min="0" step="1" value="${S().DT_DEFAULT_CAPITAL}" inputmode="numeric"></label><p class="muted">預設 <b>0</b>：先不設定起始資金，建立後可以在這裡修改，或由入金紀錄補上。填了金額會在當沖帳本寫一筆「入金」作為起始資金。</p><div class="actions"><button class="primary">建立當沖帳本</button></div><p role="status" class="form-status"></p></form>
+  <p class="muted">會在你的 Google Drive「拾股／當沖」資料夾建立 daytrade-journal.jsonl、daytrade-settings.json、daytrade-app-settings.json。原本的波段／長期帳本不會被修改。</p></div>`;}
+ const dt=books.daytrade,snap=await dt.backend.snapshot(),l=await dt.backend.api('/api/ledger'),cap=l.all?.capital??0;
+ return `<h2 id="daytrade">當沖獨立帳本</h2><div class="card"><p>狀態：<b>已建立</b>　目前顯示：<b>${esc(BOOK_LABEL[cur])}帳本</b>　當沖帳本 ${snap.loaded.entries.length} 行。</p>
+  <p>當沖起始資金（本金，含之後的入金／出金）：<b>${intc(cap)}</b> 元　估計現金：<b>${intc(l.all?.cash)}</b> 元</p>
+  <form id="dt-capital" class="grid"><label>修改當沖起始資金（元）<input name="capital" type="number" min="0" step="1" value="${Math.round(cap)}" inputmode="numeric"></label><p class="muted">修改時不會改舊紀錄，而是在當沖帳本追加一筆入金（增加）或出金（減少）作為差額。</p><div class="actions"><button class="primary">儲存起始資金</button></div><p role="status" class="form-status"></p></form>
+  <div class="actions">${cur==='daytrade'?'<button type="button" data-book-go="main">切換到波段／長期帳本</button>':'<button type="button" class="primary" data-book-go="daytrade">切換到當沖帳本</button>'}</div>
+  <p class="muted">檔案：Google Drive「拾股／當沖／daytrade-journal.jsonl」。兩個帳本各自有 Owen 收件匣、不計入清單與設定。</p></div>`;}
+function bindDaytrade(root){const f=root.querySelector('#dt-create');if(f)f.onsubmit=async e=>{e.preventDefault();const st=f.querySelector('.form-status'),v=Number(f.elements.capital.value);
+  if(!Number.isFinite(v)||v<0){st.textContent='起始資金請填 0 或正整數';return;}
+  if(!confirm(`建立當沖獨立帳本？起始資金 ${intc(v)} 元。原本的帳本不會被修改。`))return;
+  st.textContent='建立中…';try{if(books.kind==='demo'){await createDemoDaytrade(v);}else await books.createDaytrade(v);}catch(err){st.textContent=err.message;}};
+ const c=root.querySelector('#dt-capital');if(c)c.onsubmit=async e=>{e.preventDefault();const st=c.querySelector('.form-status'),v=Number(c.elements.capital.value);
+  if(!Number.isFinite(v)||v<0){st.textContent='起始資金請填 0 或正整數';return;}
+  try{const dt=books.daytrade.backend,l=await dt.api('/api/ledger'),diff=Math.round(v)-Math.round(l.all?.capital??0);if(!diff){st.textContent='金額沒有變動';return;}
+   if(!confirm(`把當沖起始資金改成 ${intc(v)} 元？會追加一筆${diff>0?'入金':'出金'} ${intc(Math.abs(diff))} 元。`))return;
+   st.textContent='儲存中…';await dt.api('/api/entries',{account:'當沖',action:diff>0?'入金':'出金',executed:true,cash_amount:Math.abs(diff),note:'調整當沖起始資金'});
+   st.textContent='已儲存';await g.ledgerReload();await decorateMore(root);}catch(err){st.textContent=err.message;}};
+ root.querySelectorAll('[data-book-go]').forEach(b=>b.onclick=()=>{LS.setItem('ledger.book',b.dataset.bookGo);location.hash='#/holdings';location.reload();});}
+async function createDemoDaytrade(v){const d=await defaults();const iso=new Date(Date.now()+28800000).toISOString().slice(0,19)+'+08:00';
+ const text=v>0?JSON.stringify({schema_version:2,id:'daytrade-capital-start',datetime:iso,recorded_at:iso,account:'當沖',symbol:null,action:'入金',executed:true,cash_amount:Math.round(v),note:'當沖起始資金',source:'網站'})+'\n':'';
+ const st=S().createMemoryStore({journalText:text,settings:d.settings,schema:d.schema,template:d.template,vocab:d.vocab,appSettings:{excluded:[],ledger:'daytrade'},label:'示範模式（假資料・當沖帳本）'});st.fileName='daytrade-journal.jsonl';
+ books.daytrade={store:st,backend:S().createBackend({store:st,prices:S().createPriceSource('./demo/prices/',undefined,{intraday:'./demo/prices/intraday/'}),now:()=>new Date(),ledgerCheck:'daytrade'})};
+ LS.setItem('ledger.book','daytrade');location.hash='#/overview';location.reload();}
 // ---------- 股價更新：頻率設定、盤中自動更新、「立即更新」----------
 const DEFAULT_MODE='30',COOLDOWN=60e3;
 const refreshMode=snap=>{const m=snap?.d?.appSettings?.priceRefresh;return m&&m in S().REFRESH_MODES?m:DEFAULT_MODE;};

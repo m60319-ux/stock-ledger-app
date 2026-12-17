@@ -150,6 +150,24 @@ body.sheet-open{overflow:hidden}
 .idt-card{background:#fff;color:#222;width:min(420px,100%);border-radius:14px 14px 0 0;padding:16px 16px 22px;display:flex;flex-direction:column;gap:10px}
 @media (min-width:720px){.idt-sheet{align-items:center}.idt-card{border-radius:14px}}
 .idt-card #idt-btn{min-height:44px}
+/* IVY-6：帳本切換列與現金卡 */
+.book-switch{display:flex;align-items:center;gap:6px;padding:8px 12px;background:#fff;border-bottom:1px solid #e5e5e5;max-width:1100px;margin:0 auto}
+.book-switch .bs-label{font-size:13px;color:#666;margin-right:4px}
+.book-switch button{border:1px solid #c62f2f;background:#fff;color:#c62f2f;border-radius:999px;padding:6px 16px;min-height:36px;font-size:15px;cursor:pointer}
+.book-switch button.on{background:#c62f2f;color:#fff;font-weight:700}
+.book-switch button.unset::after{content:'（未建立）';font-size:12px;opacity:.8}
+body.book-daytrade .book-switch button.on{background:#1f4e79;border-color:#1f4e79}
+body.book-daytrade header{background:#1f4e79}
+.book-now{margin:4px 0 8px;color:#444}
+.cash-card{display:grid;grid-template-columns:1fr auto;gap:4px 12px;align-items:center;background:#fff;border:2px solid #c62f2f;border-radius:12px;padding:10px 14px;margin:8px 0 10px}
+body.book-daytrade .cash-card{border-color:#1f4e79}
+.cash-card .cc-main{display:flex;flex-direction:column}
+.cash-card .cc-label{font-size:14px;color:#555;font-weight:600}
+.cash-card .cc-value{font-size:28px;font-weight:800;color:#222;line-height:1.2}
+.cash-card .cc-value.neg{color:#b3261e}
+.cash-card .cc-side{display:flex;flex-direction:column;align-items:flex-end;font-size:13px;color:#555;gap:2px}
+.cash-card .cc-note{grid-column:1/-1;color:#666;font-size:12.5px}
+.shared-tag{display:inline-block;font-size:11px;color:#666;background:#eee;border-radius:4px;padding:0 4px;margin-left:2px;font-weight:400}
 
 /* 靜態版（GitHub Pages）專用 */
 .static-screen{max-width:560px;margin:8px auto}.static-screen h1{font-size:22px;margin:6px 0 10px}

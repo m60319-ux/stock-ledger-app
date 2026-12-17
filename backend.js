@@ -67,7 +67,8 @@ function closedDates(cal){if(!cal)return [];return Object.values(cal.closed||{})
 // 帳本已有同 id 且內容相同 → 略過；同 id 內容不同 → 衝突（不合併、列出來）；import_key 已存在 → 視為重複匯入略過；
 // 壞行／不符 schema → 不合併、列出行號。合併時原樣追加收件匣那一行（保留位元組與順序），從不修改或刪除收件匣。
 const canon=v=>Array.isArray(v)?'['+v.map(canon).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}':JSON.stringify(v);
-function planInboxMerge(journalText,inboxText,{schema,validateEntry}={}){
+// ledgerCheck（選用，當沖帳本用）：'daytrade' → 只收 ledger 為 "daytrade" 的行；'main' → 不收 ledger 為 "daytrade" 的行（放錯收件匣的不當沖紀錄不合併）。
+function planInboxMerge(journalText,inboxText,{schema,validateEntry,ledgerCheck=null}={}){
  const out={lines:'',merged:[],already:0,duplicateImport:[],conflicts:[],invalid:[],total:0};
  if(!inboxText)return out;
  const byId=new Map(),keys=new Set();
@@ -78,13 +79,15 @@ function planInboxMerge(journalText,inboxText,{schema,validateEntry}={}){
   if(!e||typeof e!=='object'||Array.isArray(e)){out.invalid.push({line,reason:'不是物件'});return;}
   if(typeof e.id!=='string'||!e.id.trim()){out.invalid.push({line,reason:'缺少 id'});return;}
   const id=e.id,c=canon(e);
+  if(ledgerCheck==='daytrade'&&e.ledger!=='daytrade'){out.invalid.push({line,id,reason:'不是當沖帳本的紀錄（缺少 "ledger":"daytrade"），未合併'});return;}
+  if(ledgerCheck==='main'&&e.ledger==='daytrade'){out.invalid.push({line,id,reason:'這是當沖帳本的紀錄（ledger: daytrade），應放 owen-daytrade-inbox.jsonl，未合併'});return;}
   if(byId.has(id)){if(byId.get(id)===c)out.already++;else out.conflicts.push({line,id,reason:'帳本已有同 id 但內容不同'});return;}
   if(schema&&validateEntry){const errs=validateEntry(e,schema);if(errs.length){out.invalid.push({line,id,reason:'不符 schema：'+errs.slice(0,3).join('；')});return;}}
   if(e.import_key!=null&&!e.corrects&&keys.has(e.import_key)){out.duplicateImport.push({line,id,import_key:e.import_key});return;}
   byId.set(id,c);if(e.import_key!=null&&!e.corrects)keys.add(e.import_key);out.merged.push(id);out.lines+=raw+'\n';});
  return out;}
 // ---------- 後端 ----------
-function createBackend({store,prices,now=()=>new Date()}){
+function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
  let cache=null;
  async function snapshot(){if(cache)return cache;const d=await store.load();const core=C();
   const VFS=core.config.VFS;VFS[FILES.settings]=d.settings;VFS[FILES.schema]=d.schema;VFS[FILES.template]=d.template;if(d.vocab)VFS[FILES.vocab]=d.vocab;else delete VFS[FILES.vocab];
@@ -130,7 +133,7 @@ function createBackend({store,prices,now=()=>new Date()}){
  // 讀取 store 的收件匣（或使用者選的追加檔），在版本檢查下冪等合併。
  let lastMerge=null;
  async function mergeText(inboxText,source){const core=C();await snapshot();const schema=core.config.json(FILES.schema);let plan=null;
-  await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry});return {lines:plan.lines,result:plan};});
+  await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry,ledgerCheck});return {lines:plan.lines,result:plan};});
   invalidate();const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}

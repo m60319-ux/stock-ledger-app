@@ -40,6 +40,27 @@ async function discover(drive){const files=await drive.list(`appProperties has {
  return {ids:Object.fromEntries(Object.entries(by).map(([k,v])=>[k,v[0].id])),duplicates:Object.entries(by).filter(([,v])=>v.length>1).map(([k])=>k)};}
 const ROLES=['journal','settings','schema','template','vocab','app'];
 const INBOX='inbox-owen';
+// 當沖獨立帳本（IVY-6）：放在「拾股／當沖」子資料夾，角色名稱都加 daytrade- 前綴，和原本的帳本完全分開。
+const DT={folder:'daytrade-folder',journal:'daytrade-journal',settings:'daytrade-settings',app:'daytrade-app',[INBOX]:'daytrade-'+INBOX};
+const DT_NAMES={[DT.journal]:'daytrade-journal.jsonl',[DT.settings]:'daytrade-settings.json',[DT.app]:'daytrade-app-settings.json',[DT[INBOX]]:'daytrade-inbox-owen.jsonl'};
+const DT_DEFAULT_CAPITAL=0;
+// 建立當沖帳本：子資料夾＋空白帳本＋設定（沿用波段帳本的費率，本金改為當沖起始資金、不分 ETF／富邦分類）＋網站設定＋網站建立的收件匣。
+// 起始資金 > 0 時寫一筆「入金」作為起始資金（id daytrade-capital-start）；之後在設定頁修改時以入金／出金追加差額，不改舊紀錄。
+async function createDaytradeLedger(drive,mainIds,{capital=DT_DEFAULT_CAPITAL,baseSettings={},now=()=>new Date()}={}){
+ const found=await discover(drive);if(found.ids[DT.journal])return {ids:found.ids,existed:true};
+ const folder=await drive.createFolder('當沖',DT.folder,mainIds.folder);
+ const cap=Number.isFinite(+capital)&&+capital>=0?Math.round(+capital):DT_DEFAULT_CAPITAL;
+ let journal='';
+ if(cap>0){const iso=new Date(+now()+28800000).toISOString().slice(0,19)+'+08:00';journal=JSON.stringify({schema_version:2,id:'daytrade-capital-start',datetime:iso,recorded_at:iso,account:'當沖',symbol:null,action:'入金',executed:true,cash_amount:cap,note:'當沖起始資金',source:'網站'})+'\n';}
+ const st={...JSON.parse(JSON.stringify(baseSettings||{})),initial_capital:cap,accounts:{當沖:{initial_capital:cap}},ledger:'daytrade'};delete st.broker_account_group;
+ const ids={...found.ids,[DT.folder]:folder.id};
+ ids[DT.journal]=(await drive.create(DT_NAMES[DT.journal],DT.journal,folder.id,journal)).id;
+ ids[DT.settings]=(await drive.create(DT_NAMES[DT.settings],DT.settings,folder.id,JSON.stringify(st,null,2),'application/json')).id;
+ ids[DT.app]=(await drive.create(DT_NAMES[DT.app],DT.app,folder.id,JSON.stringify({excluded:[],ledger:'daytrade',daytradeCapital:cap},null,2),'application/json')).id;
+ ids[DT[INBOX]]=(await drive.create(DT_NAMES[DT[INBOX]],DT[INBOX],folder.id,'')).id;
+ return {ids,existed:false,capital:cap};}
+// 把 discover 的結果轉成當沖帳本的 store ids；沒有當沖帳本時回 null
+function daytradeIds(ids){if(!ids[DT.journal])return null;return {folder:ids[DT.folder]||ids.folder,backups:ids.backups,journal:ids[DT.journal],settings:ids[DT.settings],app:ids[DT.app],[INBOX]:ids[DT[INBOX]],schema:ids.schema,template:ids.template,vocab:ids.vocab};}
 const NAMES={journal:'journal.jsonl',settings:'settings.json',schema:'schema.json',template:'template.json',vocab:'vocab.json',app:'app-settings.json',[INBOX]:'inbox-owen.jsonl'};
 // 第一次使用：把本機檔案建立到 Drive「拾股」資料夾，下載回來比對行數與 SHA-256
 async function importToDrive(drive,{journalText,files={},appSettings={excluded:[]}},{onProgress=()=>{}}={}){
@@ -55,14 +76,14 @@ async function importToDrive(drive,{journalText,files={},appSettings={excluded:[
  const localBytes=toBytes(journalText),back=await drive.downloadBytes(j.id),backText=new TextDecoder('utf-8',{ignoreBOM:true}).decode(back);
  const local={lines:lineCount(journalText),bytes:localBytes.length,sha256:await sha256(localBytes)},remote={lines:lineCount(backText),bytes:back.length,sha256:await sha256(back)};
  return {ids,local,remote,verified:local.lines===remote.lines&&local.bytes===remote.bytes&&local.sha256===remote.sha256};}
-function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new Date(),maxAttempts=4}){
+function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new Date(),maxAttempts=4,backupPrefix=''}){
  const parseJSON=(t,name)=>{try{return JSON.parse(t);}catch{throw fail(name+' 不是有效的 JSON',422);}};
  let appVersion=null;
  async function load(){const out={};const jobs=ROLES.filter(r=>ids[r]).map(async r=>{out[r]=await drive.download(ids[r]);});await Promise.all(jobs);
   if(ids.app)appVersion=(await drive.meta(ids.app)).version;
   return {journalText:out.journal??'',settings:out.settings?parseJSON(out.settings,'settings.json'):defaults.settings,schema:out.schema?parseJSON(out.schema,'schema.json'):defaults.schema,template:out.template?parseJSON(out.template,'template.json'):defaults.template,vocab:out.vocab?parseJSON(out.vocab,'vocab.json'):defaults.vocab,appSettings:out.app?parseJSON(out.app,'app-settings.json'):{excluded:[]}};}
  async function dailyBackup(){const day=taipeiDate(now()).replaceAll('-',''),key='ledger.backup.'+ids.journal;if(storage?.getItem(key)===day)return null;
-  const name=`journal-${day}.jsonl`;let found=[];try{found=await drive.list(`name='${name}' and '${ids.backups}' in parents and trashed=false`);}catch{}
+  const name=`${backupPrefix}journal-${day}.jsonl`;let found=[];try{found=await drive.list(`name='${name}' and '${ids.backups}' in parents and trashed=false`);}catch{}
   let copy=null;if(!found.length)copy=await drive.copy(ids.journal,name,ids.backups);storage?.setItem(key,day);return copy;}
  async function append(build){
   for(let attempt=1;attempt<=maxAttempts;attempt++){
@@ -85,7 +106,7 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
   throw fail('帳本一直被其他裝置更新，請稍後再試',409,'BUSY');}
  // 覆寫設定檔前先把舊的複製一份到「拾股備份」（檔名加台北時間），從不刪除
  const stamp=()=>new Date(+now()+28800000).toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-');
- async function backupCopy(id,base){if(!ids.backups||!id)return null;return drive.copy(id,`${base}-${stamp()}.json`,ids.backups);}
+ async function backupCopy(id,base){if(!ids.backups||!id)return null;return drive.copy(id,`${backupPrefix}${base}-${stamp()}.json`,ids.backups);}
  async function saveAppSettings(v){const text=JSON.stringify(v,null,2);
   if(!ids.app){const f=await drive.create(NAMES.app,'app',ids.folder,text,'application/json');ids.app=f.id;appVersion=f.version;return;}
   const m=await drive.meta(ids.app);if(appVersion!=null&&String(m.version)!==String(appVersion))throw fail('設定已在其他裝置修改，請重新整理後再改',409);
@@ -132,5 +153,5 @@ function createMemoryDrive(){const files=new Map();let n=0,rev=0;
   about:async()=>({emailAddress:'示範帳號（假的 Drive）',displayName:'示範帳號'}),
   // 示範：使用者自己（或 Jason 用連接器）放進 Drive 的檔案，沒有本 App 的標記
   addUserFile:(name,text,parent)=>{const m=mk(name,{},parent?[parent]:[],text);return m;}};}
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDaytradeLedger,daytradeIds,DT,DT_NAMES,DT_DEFAULT_CAPITAL,createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
 })(typeof globalThis!=='undefined'?globalThis:window);

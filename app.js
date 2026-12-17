@@ -64,6 +64,7 @@ function table(headers, rows) {
   return rows.length ? `<div class="scroll"><table class="responsive"><thead><tr>${headers.map(h=>`<th>${escape(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map((v,i)=>`<td data-label="${escape(headers[i])}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : empty('目前沒有紀錄');
 }
 // 富邦與 ETF 是同一個富邦證券帳戶的兩個庫存分類、共用一個交割帳戶：現金與本金只算合併數字，負現金警示也只看合併。
+const isDayBook = () => window.LedgerSession?.book === 'daytrade';
 const groupNote = () => state.ledger.cashGroup ? `<p class="muted info-line">富邦與 ETF 是同一個富邦證券帳戶的兩個庫存分類，共用一個交割帳戶；現金只算合併數字。</p>` : '';
 function warning(a) {
   return a?.cashWarning ? `<div class="warning" role="alert"><strong>${escape(state.ledger.cashGroup?.label || '合併帳戶')}：合併現金為負，可能有入金未記錄</strong><p>可能缺少入金日期、股利或更早交易；請以券商交割戶餘額為準。</p></div>` : '';
@@ -163,6 +164,8 @@ function negativeWarning() {
   const canEx = !!window.LedgerSession?.backend?.saveExcluded && !state.status?.readonly;
   return neg.length ? `<div class="warning" role="alert">${neg.map(p => `<p>${escape(symText(p.symbol, p.name))}（${escape(p.account)}）庫存為 ${int(p.Q)} 股：賣出超過已記錄的買進，未列入庫存，請補登買進紀錄${canEx ? '，或若這檔本來就不該算進拾股，把它加入不計入清單' : ''}。${zero(p) ? `目前這些賣出以成本 0 計算，已實現與總損益因此多算約 ${int(zero(p))}。` : ''}</p>${canEx ? `<button type="button" class="primary" data-exclude="${escape(p.symbol)}" data-exname="${escape(symText(p.symbol, p.name))}">加入不計入</button>` : ''}`).join('')}</div>` : '';
 }
+const sharedCash = () => { const all = state.ledger.all; return all ? `${sInt(all.cash)} <small class="shared-tag">帳戶共用</small>` : na(NOTE.cash); };
+const sharedVal = k => { const all = state.ledger.all; if (!all) return na(NOTE.cash); const v = k === 'net' ? all.cash + all.cost + all.unrealized : all[k]; return `${int(v)} <small class="shared-tag">帳戶共用</small>`; };
 function accountBlock(title, a, {combined, note}) {
   if (!a) return `<section class="acct-block"><h2>${escape(title)}</h2>${empty('此分類尚無資料')}</section>`;
   const days = capitalDays(combined ? ['all'] : [a.account]);
@@ -170,11 +173,11 @@ function accountBlock(title, a, {combined, note}) {
   const cash = combined ? a.cash : null, netValue = combined ? a.cash + a.cost + a.unrealized : null;
   const cells = [
     tile('投資總額', int(a.capital)),
-    tile('帳戶餘額（％）', combined ? `${sInt(cash)} <small>(${pct(cap ? cash / cap : null)})</small>` : na(NOTE.cash), combined ? '估計：本金＋買賣與股利現金流' : '共用交割戶，不分開記'),
+    tile('帳戶餘額（％）', combined ? `${sInt(cash)} <small>(${pct(cap ? cash / cap : null)})</small>` : sharedCash(), combined ? '估計：本金＋買賣與股利現金流' : '整個帳戶共用，不分開記'),
     tile('股票市值', int(a.marketValue), missingHeld(a).length ? '缺價：' + escape(missingHeld(a).map(x => symText(x)).join('、')) : ''),
-    tile('帳戶現值', combined ? int(a.totalAssets) : na(NOTE.cash), combined ? '餘額＋股票市值' : ''),
+    tile('帳戶現值', combined ? int(a.totalAssets) : sharedVal('totalAssets'), combined ? '餘額＋股票市值' : '整個帳戶'),
     tile('股息', int(a.dividends)),
-    tile('帳戶淨值（％）', combined ? `${int(netValue)} <small>(${pct(cap ? netValue / cap : null)})</small>` : na(NOTE.cash), combined ? '現值扣預估賣出費稅' : ''),
+    tile('帳戶淨值（％）', combined ? `${int(netValue)} <small>(${pct(cap ? netValue / cap : null)})</small>` : sharedVal('net'), combined ? '現值扣預估賣出費稅' : '整個帳戶'),
     tile('股票損益', sInt(stock), '已實現＋未實現'),
     rateTile('年化／報酬率', cap ? stock / cap : null, days),
     tile('總損益（含息）', sInt(a.totalReturn)),
@@ -182,16 +185,31 @@ function accountBlock(title, a, {combined, note}) {
   ];
   return `<section class="acct-block"><h2>${escape(title)}${note ? ` <small>${escape(note)}</small>` : ''}</h2><div class="tiles two">${cells.join('')}</div></section>`;
 }
+// 現金卡（IVY-6）：手機與桌機都在最上方明顯顯示估計現金。分類（ETF／富邦）只是同一個券商帳戶的庫存分類，
+// 所以選了單一分類時顯示整個帳戶的現金，並註明是共用的帳戶現金，不再只顯示「—」。
+function cashCard(scope) {
+  const l = state.ledger, all = l.all; if (!all) return '';
+  const acct = scope && scope !== 'all' ? scope : null, member = acct && l.accounts[acct]?.combined;
+  const label = l.cashGroup?.label || (isDayBook() ? '當沖帳本' : '全部帳戶');
+  const cash = all.cash, cap = all.capital;
+  const note = member ? `${escape(acct)} 只是「${escape(label)}」的庫存分類，現金不分開記；這裡顯示整個帳戶的現金。`
+    : isDayBook() ? '當沖帳本自己的現金：起始資金＋入出金＋買賣現金流，與波段／長期帳本分開。'
+    : '估計：本金＋買賣與股利現金流' + (l.cashGroup ? `（${escape(label)}）` : '');
+  return `<div class="cash-card" role="group" aria-label="現金餘額"><div class="cc-main"><span class="cc-label">現金餘額${member ? '（整個帳戶）' : ''}</span><span class="cc-value ${cash < 0 ? 'neg' : ''}">${int(cash)}</span></div>
+   <div class="cc-side"><span>帳戶現值 <b>${int(all.totalAssets)}</b></span>${cap ? `<span>占本金 <b>${pct(cash / cap)}</b></span>` : ''}</div><small class="cc-note">${note}</small></div>`;
+}
 async function overview() {
   const l = state.ledger, all = l.all, days = capitalDays(['all']);
   const order = ['ETF', '富邦', ...Object.keys(l.accounts).filter(a => !['ETF', '富邦'].includes(a))].filter(a => l.accounts[a]);
   const todo = counted(filtered(state.entries)).filter(e => e.executed && ['買','賣'].includes(e.action) && !e.reason?.trim() && !isRegularPlan(e)).length;
+  const selAcct = state.account;
   app.innerHTML = `<section data-page="overview"><h1 class="sr-only">帳戶總覽</h1>
+  ${cashCard(selAcct)}
   <div class="hero tiles three">${tile('投資總額', int(all.capital))}${tile('總損益', sInt(all.totalReturn), '含息')}${rateTile('年化／報酬率', all.capital ? all.totalReturn / all.capital : null, days, '含息')}</div>
   ${warning(all)}${negativeWarning()}
   ${accountBlock('合計', all, {combined: true, note: state.ledger.cashGroup ? '同一富邦證券帳戶' : ''})}
-  ${order.map(a => accountBlock(a, l.accounts[a], {combined: false, note: '庫存分類 · 報酬率僅供參考'})).join('')}
-  <div class="notes"><p>— 表示拾股沒有可靠資料來源，不自行推估：各分類的帳戶餘額／現值／淨值（${escape(NOTE.cash)}）${days == null ? '；年化（' + escape(NOTE.annual) + '）' : ''}。</p><p>投資總額＝本金（settings：合計 ${int(all.capital)}，ETF／富邦是 Kay 的劃分）。股票損益＝已實現＋未實現（未實現扣預估賣出手續費與證交稅）；總損益＝股票損益＋股息。</p></div>
+  ${(isDayBook() && order.length <= 1 ? [] : order).map(a => accountBlock(a, l.accounts[a], {combined: false, note: '庫存分類 · 報酬率僅供參考'})).join('')}
+  <div class="notes"><p>各分類的帳戶餘額／現值／淨值標「帳戶共用」：${escape(NOTE.cash)}，所以顯示整個帳戶的數字。${days == null ? '「—」表示沒有可靠資料：年化（' + escape(NOTE.annual) + '）。' : ''}</p><p>投資總額＝本金（settings：合計 ${int(all.capital)}，ETF／富邦是 Kay 的劃分）。股票損益＝已實現＋未實現（未實現扣預估賣出手續費與證交稅）；總損益＝股票損益＋股息。</p></div>
   <h2>待辦與對帳</h2><div class="actions">${link('#/history?missing=1', '待補理由 ' + todo)}${link('#/history?pending=1', '待檢討（依 T+20 結果）')}${state.status?.static ? '' : link('#/reconcile', '● 查看對帳狀態')}</div>${state.status?.static ? '' : '<div id="overview-check" class="muted">正在讀取對帳狀態…</div>'}
   <details><summary>價格日期與來源</summary>${priceInfo()}</details></section>`;
   const [report, analysisResult] = await Promise.all([state.status?.static ? {checks: {}} : api('/api/reconcile'), api('/api/analysis?account=' + enc(state.account))]);
@@ -221,7 +239,7 @@ function holdings(){
       <div class="hgrid"><span class="hl">庫存／市值（占比）</span><span class="hl">損益試算</span><span class="hl">年化／報酬率</span>
       <span class="hv">${int(p.Q)} 股<br>${int(p.marketValue)} <small>(${pct(share)})</small></span><span class="hv big">${p.unrealized == null ? '<span class="na">—</span>' : sInt(p.unrealized)}</span><span class="hv">${sPct(p.annualized)}<br>${sPct(p.returnRate)}</span></div></a>`;
   };
-  app.innerHTML = `<section data-page="holdings"><h1 class="sr-only">庫存</h1>${summary}${negativeWarning()}
+  app.innerHTML = `<section data-page="holdings"><h1 class="sr-only">庫存</h1>${cashCard(state.account)}${summary}${negativeWarning()}
   ${missing.length ? empty('缺少價格，未計入市值與損益：' + missing.map(p => symText(p.symbol, p.name)).join('、')) : ''}
   <div class="hlist">${ps.map(cardOf).join('') || empty('尚無持股')}</div>
   <div class="notes"><p>現價取「盤中快照」（交易日 09:00–13:30 每 30 分鐘一份，鉅亨網延遲報價，證交所備援）與「最近收盤價」（證交所／櫃買中心公開資料）中較新的一份，非即時報價；漲跌與今日損益＝現價 − 前一個收盤。</p><p>損益試算＝市值 − 預估賣出手續費與證交稅 − 持有成本（移動平均，含買進手續費）。年化以成本加權平均持有天數換算，持有越短波動越大。占比＝占目前列出持股的市值比例。</p></div></section>`;
@@ -357,7 +375,7 @@ function toast(msg) { let t = document.querySelector('.toast'); if (!t) { t = do
 // 不計融資自備款、利息與融資金額）、融券（放空，帳本還不支援，暫不開放儲存）。
 function openTradeSheet(pre = {}) {
   if (state.status?.readonly) return;
-  const accounts = [...new Set(['ETF', '富邦', ...Object.keys(state.ledger?.accounts || {})])];
+  const accounts = isDayBook() ? ['當沖'] : [...new Set(['ETF', '富邦', ...Object.keys(state.ledger?.accounts || {})])];
   const acct0 = pre.account || (state.account !== 'all' ? state.account : accounts[0]);
   const today = now().slice(0, 10);
   const seg = (name, opts, val) => `<div class="seg" role="radiogroup" data-seg="${name}">${opts.map(([v, t]) => `<button type="button" role="radio" data-v="${escape(v)}" aria-checked="${v === val}">${escape(t)}</button>`).join('')}</div>`;
@@ -454,7 +472,7 @@ function select(name,label,options,value=''){return `<label>${escape(label)}<sel
 function newEntry(query){
  const original=state.entries.find(e=>e.id===query.get('amend')),e=original||{};
  const actions=(state.status.actions||['買','賣','不買','不賣','觀望','現金股利','股票股利','入金','出金','分割','減資','其他調整']).filter(a=>a!=='檢討');
- app.innerHTML=`<section data-page="new"><h1>${original?'更正紀錄':'記一筆'}</h1><p class="muted">先留下當下的想法，日後再回顧。</p><form id="entry-form"><fieldset><legend>動作</legend><div class="actions">${actions.map(a=>`<button type="button" data-action="${escape(a)}" class="${a===(e.action||'買')?'selected':''}">${escape(a)}</button>`).join('')}</div><input type="hidden" name="action" value="${escape(e.action||'買')}"></fieldset><div class="grid">${select('account','帳戶',[...new Set(['ETF','富邦',...Object.keys(state.ledger.accounts)])],e.account||(state.account==='all'?'富邦':state.account))}${field('datetime','日期時間（台北時間）','datetime-local',e.datetime?.slice(0,16)||now())}${field('symbol','代號','text',e.symbol)}${field('name','名稱','text',e.name)}${field('price','價格','number',e.price)}${field('quantity','數量','number',e.quantity)}${select('unit','單位',['股','張'],e.unit||'股')}${select('trade_type','交易類型',['現股','零股','當沖'],e.trade_type||'現股')}${select('security_type','類型',['','股票','ETF','債券ETF'],e.security_type)}${select('market','市場',['','上市','上櫃','興櫃'],e.market)}</div><label><input name="executed" type="checkbox" ${e.executed!==false?'checked':''}> 已成交／已執行</label><label><input name="regular_plan" type="checkbox" ${isRegularPlan(e)?'checked':''}> 定期定額</label><fieldset><legend>費用與淨額（自動推算，可修改）</legend><div class="grid">${field('commission','手續費','number',e.commission)}${field('tax','證交稅','number',e.tax)}${field('other_fees','其他費用','number',e.other_fees)}${field('net_amount','交易淨額','number',e.net_amount)}</div><p id="fees-note" class="muted">尚未試算</p></fieldset><fieldset><legend>決策紀錄</legend><label>理由<textarea name="reason">${escape(e.reason)}</textarea></label><p>標籤</p><div class="actions">${(state.status.vocab.tags||[]).map(t=>`<label class="pill"><input type="checkbox" name="tags" value="${escape(t)}" ${(e.tags||[]).includes(t)?'checked':''}> ${escape(t)}</label>`).join('')}</div>${field('custom_tags','自訂標籤（以、分隔）','text',(e.tags||[]).filter(t=>!state.status.vocab.tags.includes(t)).join('、'))}<div class="grid">${select('emotion','情緒',['',...(state.status.vocab.emotions||[]),...((e.emotion&&!state.status.vocab.emotions.includes(e.emotion))?[e.emotion]:[])],e.emotion)}${select('confidence','信心',['','1','2','3','4','5'],String(e.confidence||''))}${field('expectation','預期','text',e.expectation)}${field('stop_loss_price','停損價','number',e.stop_loss_price)}${field('take_profit_price','停利價','number',e.take_profit_price)}${field('horizon_days','預計持有天數','number',e.horizon_days)}${field('market_context','市場狀況','text',e.market_context)}</div></fieldset><fieldset><legend>現金、股利與調整欄位</legend><div class="grid">${field('cash_amount','實收／入出金金額','number',e.cash_amount)}${field('ex_date','除息日','date',e.ex_date)}${field('dividend_per_share','每股股利','number',e.dividend_per_share)}${field('gross_dividend','扣款前金額','number',e.gross_dividend)}${field('nhi_premium','二代健保','number',e.nhi_premium)}${field('remit_fee','匯費','number',e.remit_fee)}${field('shares_change','股數增減','number',e.shares_change)}${field('split_ratio','分割比例','number',e.split_ratio)}</div></fieldset><label>備註<textarea name="note">${escape(e.note)}</textarea></label><button class="primary" type="submit">預覽將寫入的紀錄</button><div id="entry-preview"></div><p id="form-message" role="status"></p></form></section>`;
+ app.innerHTML=`<section data-page="new"><h1>${original?'更正紀錄':'記一筆'}</h1><p class="muted">先留下當下的想法，日後再回顧。</p><form id="entry-form"><fieldset><legend>動作</legend><div class="actions">${actions.map(a=>`<button type="button" data-action="${escape(a)}" class="${a===(e.action||'買')?'selected':''}">${escape(a)}</button>`).join('')}</div><input type="hidden" name="action" value="${escape(e.action||'買')}"></fieldset><div class="grid">${select('account','帳戶',isDayBook()?['當沖']:[...new Set(['ETF','富邦',...Object.keys(state.ledger.accounts)])],e.account||(isDayBook()?'當沖':state.account==='all'?'富邦':state.account))}${field('datetime','日期時間（台北時間）','datetime-local',e.datetime?.slice(0,16)||now())}${field('symbol','代號','text',e.symbol)}${field('name','名稱','text',e.name)}${field('price','價格','number',e.price)}${field('quantity','數量','number',e.quantity)}${select('unit','單位',['股','張'],e.unit||'股')}${select('trade_type','交易類型',['現股','零股','當沖'],e.trade_type||'現股')}${select('security_type','類型',['','股票','ETF','債券ETF'],e.security_type)}${select('market','市場',['','上市','上櫃','興櫃'],e.market)}</div><label><input name="executed" type="checkbox" ${e.executed!==false?'checked':''}> 已成交／已執行</label><label><input name="regular_plan" type="checkbox" ${isRegularPlan(e)?'checked':''}> 定期定額</label><fieldset><legend>費用與淨額（自動推算，可修改）</legend><div class="grid">${field('commission','手續費','number',e.commission)}${field('tax','證交稅','number',e.tax)}${field('other_fees','其他費用','number',e.other_fees)}${field('net_amount','交易淨額','number',e.net_amount)}</div><p id="fees-note" class="muted">尚未試算</p></fieldset><fieldset><legend>決策紀錄</legend><label>理由<textarea name="reason">${escape(e.reason)}</textarea></label><p>標籤</p><div class="actions">${(state.status.vocab.tags||[]).map(t=>`<label class="pill"><input type="checkbox" name="tags" value="${escape(t)}" ${(e.tags||[]).includes(t)?'checked':''}> ${escape(t)}</label>`).join('')}</div>${field('custom_tags','自訂標籤（以、分隔）','text',(e.tags||[]).filter(t=>!state.status.vocab.tags.includes(t)).join('、'))}<div class="grid">${select('emotion','情緒',['',...(state.status.vocab.emotions||[]),...((e.emotion&&!state.status.vocab.emotions.includes(e.emotion))?[e.emotion]:[])],e.emotion)}${select('confidence','信心',['','1','2','3','4','5'],String(e.confidence||''))}${field('expectation','預期','text',e.expectation)}${field('stop_loss_price','停損價','number',e.stop_loss_price)}${field('take_profit_price','停利價','number',e.take_profit_price)}${field('horizon_days','預計持有天數','number',e.horizon_days)}${field('market_context','市場狀況','text',e.market_context)}</div></fieldset><fieldset><legend>現金、股利與調整欄位</legend><div class="grid">${field('cash_amount','實收／入出金金額','number',e.cash_amount)}${field('ex_date','除息日','date',e.ex_date)}${field('dividend_per_share','每股股利','number',e.dividend_per_share)}${field('gross_dividend','扣款前金額','number',e.gross_dividend)}${field('nhi_premium','二代健保','number',e.nhi_premium)}${field('remit_fee','匯費','number',e.remit_fee)}${field('shares_change','股數增減','number',e.shares_change)}${field('split_ratio','分割比例','number',e.split_ratio)}</div></fieldset><label>備註<textarea name="note">${escape(e.note)}</textarea></label><button class="primary" type="submit">預覽將寫入的紀錄</button><div id="entry-preview"></div><p id="form-message" role="status"></p></form></section>`;
  const form=document.querySelector('#entry-form');let feeManual=false,revision=0,lastPreview=null;
  const collect=()=>{const f=new FormData(form),v={};for(const [k,value]of f){if(['tags','custom_tags'].includes(k))continue;v[k]=value;}for(const input of form.querySelectorAll('[type=number]'))v[input.name]=input.value===''?null:Number(input.value);v.confidence=v.confidence?Number(v.confidence):null;v.executed=f.has('executed');v.regular_plan=f.has('regular_plan');v.tags=[...new Set([...f.getAll('tags'),...(f.get('custom_tags')||'').split('、').map(t=>t.trim()).filter(Boolean)])];v.datetime=v.datetime+':00+08:00';if(['買','賣'].includes(v.action)){v.commission_estimated=!feeManual;v.tax_estimated=!feeManual;}else if(v.quantity==null){delete v.unit;delete v.trade_type;}if(['買','賣'].includes(v.action)){if(!feeManual&&lastPreview&&lastPreview.fee_rebate!=null&&v.commission===lastPreview.commission)v.fee_rebate=lastPreview.fee_rebate;else if(feeManual)v.fee_rebate=null;}v.schema_version=2;v.currency='TWD';v.source='網站';for(const k of ['ex_date','market','security_type'])if(!v[k])v[k]=null;return v;};
  form.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>{form.elements.action.value=b.dataset.action;form.querySelectorAll('[data-action]').forEach(x=>x.classList.toggle('selected',x===b));form.dispatchEvent(new Event('input'));});
