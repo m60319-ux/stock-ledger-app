@@ -338,28 +338,34 @@ async function stock(parts) {
   if (state.account !== 'all' && account !== state.account) { app.innerHTML = '<section data-page="stock">' + empty('此標的不在目前帳戶，請切換頂部帳戶。') + '</section>'; return; }
   const s = await api(`/api/stock/${enc(account)}/${enc(symbol)}`), p = s.position, name = symText(symbol, p?.name || s.events?.find(e => e.name)?.name);
   const ro = !!state.status?.readonly;
-  const actions = `<div class="sacts" role="group" aria-label="操作">${ro ? '' : `<button type="button" class="sact" data-act="edit" aria-label="編輯">${ICON.edit}</button>`}<button type="button" class="sact" data-act="share" aria-label="分享">${ICON.share}</button>${ro ? '' : `<button type="button" class="sact" data-act="add" aria-label="新增">${ICON.plus}</button>`}</div>`;
+  const key = account + '|' + symbol; if (lotEditKey !== key) { lotEditKey = key; lotEditing = false; }
+  const actions = `<div class="sacts" role="group" aria-label="操作">${ro ? '' : `<button type="button" class="sact" data-act="edit" aria-label="${lotEditing ? '完成' : '編輯'}" aria-pressed="${lotEditing}">${lotEditing ? ICON.check : ICON.edit}</button>`}<button type="button" class="sact" data-act="share" aria-label="分享">${ICON.share}</button>${ro ? '' : `<button type="button" class="sact" data-act="add" aria-label="新增">${ICON.plus}</button>`}</div>`;
   const lots = (s.lots || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const lotTools = l => ro || !l.id ? '' : `<div class="lot-head"><span class="lot-title">${escape(l.type)}・${escape(l.date)}</span><span class="lot-tools"><button type="button" class="lot-btn" data-lot-edit="${escape(l.id)}" title="編輯這筆交易" aria-label="編輯這筆交易：${escape(l.date)} ${escape(l.type)} ${int(l.orig)} 股">${ICON.edit}<span>編輯</span></button><button type="button" class="lot-btn danger" data-lot-void="${escape(l.id)}" title="刪除（作廢）這筆交易" aria-label="刪除（作廢）這筆交易：${escape(l.date)} ${escape(l.type)} ${int(l.orig)} 股">${ICON.trash}<span>刪除</span></button></span></div>`;
-  const lotCard = l => `<div class="lot">${lotTools(l)}<span class="ll">損益試算</span><span class="ll">*年化/報酬率</span><span class="lv ${tone(l.pnl)}">${l.pnl == null ? '<span class="na">—</span>' : int(l.pnl)}</span><span class="lv">${annRet(l.ann, l.ret)}</span>
+  const lotDesc = l => `${l.date} ${l.type} ${int(l.orig)} 股`;
+  const lotAttr = l => ro || !l.id ? '' : ` data-lot="${escape(l.id)}" tabindex="0" title="點一下修改這筆交易" aria-label="修改這筆交易：${escape(lotDesc(l))}"`;
+  const lotMinus = l => ro || !l.id ? '' : `<button type="button" class="lot-minus" data-lot-del="${escape(l.id)}" title="刪除這筆交易" aria-label="刪除這筆交易：${escape(lotDesc(l))}"><span aria-hidden="true">−</span></button>`;
+  const lotCard = l => `<div class="lot"${lotAttr(l)}>${lotMinus(l)}<span class="ll">損益試算</span><span class="ll">*年化/報酬率</span><span class="lv ${tone(l.pnl)}">${l.pnl == null ? '<span class="na">—</span>' : int(l.pnl)}</span><span class="lv">${annRet(l.ann, l.ret)}</span>
    <span class="ll">庫存股數</span><span class="ll">持有成本</span><span class="lv">${int(l.qty)}${l.qty !== l.orig ? `<small>／原 ${int(l.orig)}</small>` : ''}</span><span class="lv">${int(l.cost)}</span>
    <span class="ll">成交價格</span><span class="ll">成交日期</span><span class="lv">${priceFmt(l.price)}</span><span class="lv">${escape(l.date)}</span>
    <span class="ll">交易類型</span><span class="ll">手續費</span><span class="lv">${escape(l.type)}</span><span class="lv">${int(l.commission)}</span></div>`;
   const lotQ = lots.reduce((n, l) => n + l.qty, 0);
-  app.innerHTML = `<section data-page="stock" class="stockpage">${stockBar(name, {actions})}
+  app.innerHTML = `<section data-page="stock" class="stockpage${lotEditing ? ' editing' : ''}">${stockBar(name, {actions})}
    ${p && p.Q > 0 ? `<div class="sband"><div><span>持有成本</span><b>${int(p.C)}</b></div><div><span>庫存損益</span><b class="${tone(p.unrealized)}">${p.unrealized == null ? '—' : int(p.unrealized)}</b></div><div><span>*年化/報酬率</span><b>${annRet(p.annualized, p.returnRate)}</b></div></div>` : '<div class="sband single"><div><span>目前無持股</span></div></div>'}
    <div class="sline"><span class="muted">${quoteNote(s.quote)}${state.account === 'all' ? `・${escape(account)}` : ''}</span><a class="slink" href="#/stock/${enc(account)}/${enc(symbol)}/detail">詳細資訊 ›</a></div>
    ${s.lots == null ? empty('這個版本的伺服器沒有提供庫存批次，請到「詳細資訊」查看。') : lots.length ? `<div class="lots">${lots.map(lotCard).join('')}</div>` : empty('沒有未賣出的買進批次')}
    ${p && lots.length && lotQ !== p.Q ? `<p class="notes">批次股數合計 ${int(lotQ)} 股，帳本為 ${int(p.Q)} 股（分割、減資或手動調整未反映在批次上），以帳本為準。</p>` : ''}
    <div class="notes"><p>每張卡片是一筆尚未賣完的買進（或配股）。賣出時依先進先出（FIFO）從最早的批次扣股數，與券商庫存明細相同；部分賣出的批次顯示剩下的股數（括號內為原始股數），持有成本與手續費按剩下的比例計算。</p><p>上方「持有成本」「庫存損益」用帳本的移動平均成本，和各批次加總可能差幾元。損益試算已扣預估賣出手續費與證交稅。</p></div></section>`;
   bindBack('list');
-  app.querySelectorAll('[data-lot-edit]').forEach(b => b.onclick = () => lotEdit(b.dataset.lotEdit, {account, symbol}));
-  app.querySelectorAll('[data-lot-void]').forEach(b => b.onclick = () => lotVoid(b.dataset.lotVoid, {account, symbol}));
+  app.querySelectorAll('[data-lot]').forEach(c => { c.onclick = () => lotEdit(c.dataset.lot, {account, symbol}); c.onkeydown = ev => { if (ev.target === c && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); lotEdit(c.dataset.lot, {account, symbol}); } }; });
+  app.querySelectorAll('[data-lot-del]').forEach(b => b.onclick = ev => { ev.stopPropagation(); lotVoid(b.dataset.lotDel, {account, symbol}); });
   app.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
     const act = b.dataset.act;
     if (act === 'add') openTradeSheet({account, symbol, name, side: '買'});
     else if (act === 'share') shareStock(name, p, s.quote);
-    else if (act === 'edit') editPicker(s.events || [], name);
+    else if (act === 'edit') {
+      lotEditing = !lotEditing; app.querySelector('.stockpage').classList.toggle('editing', lotEditing);
+      b.innerHTML = lotEditing ? ICON.check : ICON.edit; b.setAttribute('aria-label', lotEditing ? '完成' : '編輯'); b.setAttribute('aria-pressed', String(lotEditing));
+    }
   });
 }
 
@@ -370,8 +376,11 @@ async function lotDone(msg, {account, symbol}, voided) {
   if (voided) { const p = (state.ledger?.positions || []).find(x => x.account === account && x.symbol === symbol); if (!p || !(p.Q > 0)) location.hash = '#/holdings'; }
   toast(msg);
 }
+let lotEditing = false, lotEditKey = '';
+// 點批次卡片：買賣紀錄開「修改」視窗（和「新增」同一個畫面，欄位帶入原值）；配股等其他紀錄開通用的編輯表單。
 function lotEdit(id, ctx) {
   const e = state.entries.find(x => x.id === id); if (!e) { toast('找不到這筆紀錄，請重新整理'); return; }
+  if (['買', '賣'].includes(e.action)) { openTradeSheet({edit: e, symbol: e.symbol, name: e.name || nameOf(e.symbol) || ''}); return; }
   const o = openSheet({title: '編輯這筆交易', ok: false, body: '<div class="sheet-pad lot-sheet">' + editForm(e) + '</div>'});
   const form = o.querySelector('.inline-edit'), status = form.querySelector('.form-status'), box = form.querySelector('.void-confirm');
   const busy = on => form.querySelectorAll('button').forEach(b => b.disabled = on);
@@ -383,11 +392,10 @@ function lotEdit(id, ctx) {
 }
 function lotVoid(id, ctx) {
   const e = state.entries.find(x => x.id === id); if (!e) { toast('找不到這筆紀錄，請重新整理'); return; }
-  const o = openSheet({title: '刪除（作廢）這筆交易？', ok: false, body: '<div class="inline-edit lot-void"><p class="lot-void-sum"><b>' + escape(lotLabel(e)) + '</b></p><p class="warning">作廢後這筆不再計入帳務（庫存、成本、損益都會重算），但原紀錄與更正歷史都會保留。確定要作廢嗎？</p><label>作廢原因（必填）<textarea name="void_reason" rows="2"></textarea></label><p role="status" class="form-status"></p><div class="actions edit-buttons"><button type="button" class="danger" data-void-confirm>確認作廢</button><button type="button" data-void-cancel>不要作廢</button></div></div>'});
+  const o = openSheet({title: '刪除這筆交易？', ok: false, body: '<div class="inline-edit lot-void"><p class="lot-void-sum"><b>' + escape(lotLabel(e)) + '</b></p><p class="warning">刪除後這筆不再計入帳務（庫存、成本、損益都會重算）。系統是「作廢」而不是真的抹掉：原紀錄與更正歷史都會保留。確定要刪除嗎？</p><label>原因（選填）<textarea name="void_reason" rows="2" placeholder="例如：重複登錄"></textarea></label><p role="status" class="form-status"></p><div class="actions edit-buttons"><button type="button" class="danger" data-void-confirm>確認刪除</button><button type="button" data-void-cancel>取消</button></div></div>'});
   const status = o.querySelector('.form-status'), ta = o.querySelector('textarea'), busy = on => o.querySelectorAll('button').forEach(b => b.disabled = on);
   o.querySelector('[data-void-cancel]').onclick = closeSheet;
-  o.querySelector('[data-void-confirm]').onclick = async () => { const reason = ta.value.trim(); if (!reason) { status.textContent = '請填寫作廢原因'; ta.focus(); return; } busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已作廢（原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
-  setTimeout(() => ta.focus(), 250);
+  o.querySelector('[data-void-confirm]').onclick = async () => { const reason = ta.value.trim() || '從庫存明細刪除'; busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已刪除（作廢；原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
 }
 // 分享：只分享自己選的摘要文字（手機叫出系統分享選單；不支援就複製到剪貼簿）
 async function shareStock(name, p, q) {
@@ -426,7 +434,7 @@ async function stockDetail(account, symbol) {
 // ---------- 底部彈出視窗（新增交易、選紀錄）----------
 function closeSheet() { const o = document.querySelector('.sheet-overlay'); if (!o) return; o.classList.remove('open'); document.body.classList.remove('sheet-open'); setTimeout(() => o.remove(), 200); }
 function openSheet({title, body, ok = true, onOk}) {
-  closeSheet(); document.querySelector('.sheet-overlay')?.remove();
+  closeSheet(); document.querySelector('.sheet-overlay')?.remove(); document.querySelector('.toast')?.classList.remove('show');
   const o = document.createElement('div'); o.className = 'sheet-overlay';
   o.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${escape(title)}"><div class="sheet-head"><button type="button" class="sbtn" data-x aria-label="取消">${ICON.close}</button><h2>${escape(title)}</h2>${ok ? `<button type="button" class="sbtn" data-ok aria-label="儲存">${ICON.check}</button>` : '<span class="sbtn-space"></span>'}</div><div class="sheet-body">${body}</div></div>`;
   document.body.append(o); document.body.classList.add('sheet-open');
@@ -442,26 +450,30 @@ function toast(msg) { let t = document.querySelector('.toast'); if (!t) { t = do
 // 不計融資自備款、利息與融資金額）、融券（放空，帳本還不支援，暫不開放儲存）。
 function openTradeSheet(pre = {}) {
   if (state.status?.readonly) return;
+  const ed = pre.edit || null, edShares = ed ? (Number(ed.quantity) || 0) * (ed.unit === '張' ? 1000 : 1) : 0;
   const accounts = isDayBook() ? ['當沖'] : [...new Set(['ETF', '富邦', ...Object.keys(state.ledger?.accounts || {})])];
-  const acct0 = pre.account || (state.account !== 'all' ? state.account : accounts[0]);
+  if (ed && !accounts.includes(ed.account)) accounts.push(ed.account);
+  const acct0 = ed ? ed.account : pre.account || (state.account !== 'all' ? state.account : accounts[0]);
   const today = now().slice(0, 10);
   const seg = (name, opts, val) => `<div class="seg" role="radiogroup" data-seg="${name}">${opts.map(([v, t]) => `<button type="button" role="radio" data-v="${escape(v)}" aria-checked="${v === val}">${escape(t)}</button>`).join('')}</div>`;
-  const o = openSheet({title: '新增', body: `<form class="trade" novalidate autocomplete="off">
+  const o = openSheet({title: ed ? '修改' : '新增', body: `<form class="trade" novalidate autocomplete="off">
     <label class="tl">投資帳戶<select name="account" class="pill-select">${accounts.map(a => `<option ${a === acct0 ? 'selected' : ''}>${escape(a)}</option>`).join('')}</select></label>
-    <label class="tl">股票代號（上市櫃、興櫃）</label><div class="symrow"><input name="symbol" inputmode="text" autocapitalize="characters" value="${escape(pre.symbol || '')}" aria-label="股票代號"><span class="symname" id="sym-name">${escape(pre.name || '')}</span></div>
-    <span class="tl">交易類型</span>${seg('kind', [['現貨', '現貨'], ['融資', '融資'], ['融券', '融券']], '現貨')}
-    <span class="tl">買進賣出</span>${seg('side', [['買', '買進'], ['賣', '賣出']], pre.side || '買')}
-    <div class="trow3"><label class="tl">成交日期<input name="date" type="date" value="${today}" max="${today}"></label><label class="tl">成交股數<input name="shares" type="number" inputmode="numeric" min="1" step="1"></label><div class="inv"><button type="button" class="linkbtn" id="inv-pick">庫存選擇</button><div class="stepper"><button type="button" data-step="-1" aria-label="減少 1 股">−</button><button type="button" data-step="1" aria-label="增加 1 股">＋</button></div></div></div>
-    <div class="trow3"><label class="tl">成交價格<input name="price" type="number" inputmode="decimal" step="any" min="0"></label><label class="tl">手續費<input name="commission" type="number" inputmode="numeric" step="1" min="0"></label><label class="tl right">淨收付<input name="net" readonly tabindex="-1" value="0"></label></div>
-    <label class="tl">備註<input name="note"></label>
+    <label class="tl">股票代號（上市櫃、興櫃）</label><div class="symrow"><input name="symbol" inputmode="text" autocapitalize="characters" ${ed ? 'readonly' : ''} value="${escape(pre.symbol || '')}" aria-label="股票代號"><span class="symname" id="sym-name">${escape(pre.name || '')}</span></div>
+    <span class="tl">交易類型</span>${seg('kind', [['現貨', '現貨'], ['融資', '融資'], ['融券', '融券']], ed && ['融資', '融券'].includes(ed.trade_type) ? ed.trade_type : '現貨')}
+    <span class="tl">買進賣出</span>${seg('side', [['買', '買進'], ['賣', '賣出']], ed ? ed.action : pre.side || '買')}
+    <div class="trow3"><label class="tl">成交日期<input name="date" type="date" value="${ed ? escape(ed.datetime.slice(0, 10)) : today}" max="${today}"></label><label class="tl">成交股數<input name="shares" type="number" inputmode="numeric" min="1" step="1" value="${ed ? edShares : ''}"></label><div class="inv"><button type="button" class="linkbtn" id="inv-pick">庫存選擇</button><div class="stepper"><button type="button" data-step="-1" aria-label="減少 1 股">−</button><button type="button" data-step="1" aria-label="增加 1 股">＋</button></div></div></div>
+    <div class="trow3"><label class="tl">成交價格<input name="price" type="number" inputmode="decimal" step="any" min="0" value="${ed && ed.price != null ? ed.price : ''}"></label><label class="tl">手續費<input name="commission" type="number" inputmode="numeric" step="1" min="0" value="${ed && ed.commission != null ? ed.commission : ''}"></label><label class="tl right">淨收付<input name="net" readonly tabindex="-1" value="0"></label></div>
+    <label class="tl">備註<input name="note" value="${ed ? escape(ed.note || '') : ''}"></label>
     <p class="muted small" id="fee-note">手續費依帳戶費率自動試算（可改）；賣出另扣證交稅。</p>
     <p class="form-err" id="trade-err" role="alert"></p>
-    <p class="sheet-more"><a href="#/new">股利、入出金等其他紀錄 ›</a></p></form>`, onOk: () => save()});
+    ${ed ? '' : '<p class="sheet-more"><a href="#/new">股利、入出金等其他紀錄 ›</a></p>'}</form>`, onOk: () => save()});
   const f = o.querySelector('form'), el = n => f.elements[n], err = o.querySelector('#trade-err'), nameEl = o.querySelector('#sym-name');
-  let feeManual = false, preview = null, sec = {name: pre.name || '', market: null, security_type: null}, seq = 0, timer = 0;
+  let feeManual = !!ed && ed.commission != null, feeEdited = false, preview = null, sec = {name: pre.name || '', market: ed?.market || null, security_type: ed?.security_type || null}, seq = 0, timer = 0;
+  const feeAuto = () => { if (ed && !feeEdited) feeManual = false; }; // 修改：價量日期帳戶買賣改了但手續費沒動 → 重新試算
   const segVal = n => o.querySelector(`[data-seg="${n}"] [aria-checked="true"]`)?.dataset.v;
-  o.querySelectorAll('.seg button').forEach(b => b.onclick = () => { b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked', String(x === b))); recalc(); });
-  o.querySelector('.sheet-more a').onclick = () => closeSheet();
+  o.querySelectorAll('.seg button').forEach(b => b.onclick = () => { b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked', String(x === b))); feeAuto(); recalc(); });
+  if (o.querySelector('.sheet-more a')) o.querySelector('.sheet-more a').onclick = () => closeSheet();
+  if (ed) o.querySelector('#inv-pick').hidden = true;
   const held = () => (state.ledger?.positions || []).filter(p => p.account === el('account').value && p.Q > 0);
   const lookup = async () => {
     const my = ++seq, code = el('symbol').value.trim().toUpperCase();
@@ -471,7 +483,7 @@ function openTradeSheet(pre = {}) {
     try { const r = await api('/api/security?symbol=' + enc(code)); if (my !== seq) return; sec = {name: r.name || local || '', market: r.market, security_type: r.security_type}; nameEl.textContent = sec.name || '查無名稱'; } catch { if (my === seq && !local) nameEl.textContent = '查無名稱'; }
   };
   el('symbol').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { lookup(); recalc(); }, 250); });
-  if (pre.symbol) lookup();
+  if (pre.symbol && !ed) lookup();
   o.querySelector('#inv-pick').onclick = () => {
     const list = held();
     const box = document.createElement('div'); box.className = 'inv-list';
@@ -479,10 +491,10 @@ function openTradeSheet(pre = {}) {
     o.querySelector('.inv-list')?.remove(); o.querySelector('.trow3').after(box);
     box.querySelectorAll('[data-sym]').forEach(b => b.onclick = () => { const p = list.find(x => x.symbol === b.dataset.sym); el('symbol').value = p.symbol; nameEl.textContent = symText(p.symbol, p.name); if (segVal('side') === '賣') el('shares').value = p.Q; box.remove(); lookup(); recalc(); });
   };
-  o.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { el('shares').value = Math.max(0, (Number(el('shares').value) || 0) + Number(b.dataset.step)) || ''; recalc(); });
-  el('commission').addEventListener('input', () => { feeManual = el('commission').value !== ''; recalc(true); });
-  el('account').addEventListener('change', () => recalc());
-  ['shares', 'price', 'date'].forEach(n => el(n).addEventListener('input', () => recalc()));
+  o.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { el('shares').value = Math.max(0, (Number(el('shares').value) || 0) + Number(b.dataset.step)) || ''; feeAuto(); recalc(); });
+  el('commission').addEventListener('input', () => { feeEdited = true; feeManual = el('commission').value !== ''; recalc(true); });
+  el('account').addEventListener('change', () => { feeAuto(); recalc(); });
+  ['shares', 'price', 'date'].forEach(n => el(n).addEventListener('input', () => { feeAuto(); recalc(); }));
   const draft = () => {
     const side = segVal('side'), kind = segVal('kind'), shares = Number(el('shares').value), price = Number(el('price').value), date = el('date').value;
     const t = now(); const time = date === t.slice(0, 10) ? t.slice(11, 16) : '13:30';
@@ -504,6 +516,7 @@ function openTradeSheet(pre = {}) {
   }
   let saving = false;
   async function save() {
+    if (ed) return saveEdit();
     if (saving) return; const d = draft(), problems = [];
     if (!d.v.account) problems.push('請選擇投資帳戶');
     if (!/^[0-9A-Z]{4,6}$/.test(d.v.symbol)) problems.push('股票代號格式不對');
@@ -523,8 +536,39 @@ function openTradeSheet(pre = {}) {
     try { await api('/api/entries', v); closeSheet(); toast(`已新增：${d.side === '賣' ? '賣出' : '買進'} ${v.name || v.symbol} ${int(d.shares)} 股`); await load(); }
     catch (e) { err.textContent = e.message; ok.disabled = false; saving = false; }
   }
+  // 修改：只送出有變動的欄位，追加 corrects 更正紀錄（原紀錄保留）；價量日期帳戶買賣改了但手續費沒改 → 清空費稅讓系統重算。
+  async function saveEdit() {
+    if (saving) return; const d = draft(), problems = [];
+    if (!d.v.account) problems.push('請選擇投資帳戶');
+    if (d.kind === '融券') problems.push('融券（放空）帳本還不支援計算，暫時不能儲存');
+    if (!/^\d{4}-\d\d-\d\d$/.test(d.date) || d.date > today) problems.push('成交日期不能是未來');
+    if (!(Number.isInteger(d.shares) && d.shares > 0)) problems.push('成交股數要是正整數');
+    if (!(d.price > 0)) problems.push('成交價格要大於 0');
+    const fee = el('commission').value === '' ? null : Number(el('commission').value);
+    if (fee != null && !(Number.isInteger(fee) && fee >= 0)) problems.push('手續費要是 0 以上的整數');
+    if (problems.length) { err.textContent = problems.join('；'); return; }
+    const out = {}, note = el('note').value.trim();
+    if (d.v.account !== ed.account) out.account = d.v.account;
+    if (d.side !== ed.action) out.action = d.side;
+    if (d.date !== ed.datetime.slice(0, 10)) out.datetime = `${d.date}T${ed.datetime.slice(11, 19) || '13:30:00'}${ed.datetime.slice(19) || '+08:00'}`;
+    const sharesChanged = d.shares !== edShares;
+    if (d.price !== Number(ed.price)) out.price = d.price;
+    if (sharesChanged) { out.quantity = d.shares; out.unit = '股'; }
+    const kind0 = ed.trade_type === '融資' ? '融資' : '現貨';
+    if (d.kind !== kind0 || (sharesChanged && d.kind !== '融資')) out.trade_type = d.kind === '融資' ? '融資' : d.shares % 1000 === 0 ? '現股' : '零股';
+    if (note !== String(ed.note || '')) out.note = note;
+    if (feeEdited && fee !== (ed.commission ?? null)) {
+      await recalc(); if (!preview) { err.textContent = err.textContent || '無法試算費用，請稍後再試'; return; }
+      const commission = fee ?? preview.commission, tax = d.side === '賣' ? preview.tax : 0, gross = Math.floor(preview.gross);
+      Object.assign(out, {gross_amount: gross, commission, tax, net_amount: d.side === '賣' ? gross - commission - tax : -(gross + commission), fee_rebate: null, commission_estimated: false, tax_estimated: true});
+    } else if (['price', 'quantity', 'action', 'account', 'datetime'].some(k => k in out)) Object.assign(out, {gross_amount: null, commission: null, tax: null, net_amount: null, fee_rebate: null});
+    if (!Object.keys(out).length) { closeSheet(); toast('沒有變更'); return; }
+    saving = true; const ok = o.querySelector('[data-ok]'); ok.disabled = true;
+    try { await api('/api/entries/' + enc(ed.id) + '/amend', out); closeSheet(); toast('已儲存更正'); await load(); }
+    catch (e) { err.textContent = e.message; ok.disabled = false; saving = false; }
+  }
   if (pre.symbol) recalc();
-  setTimeout(() => el(pre.symbol ? 'shares' : 'symbol').focus({preventScroll: true}), 250);
+  if (!ed) setTimeout(() => el(pre.symbol ? 'shares' : 'symbol').focus({preventScroll: true}), 250);
   return o;
 }
 document.addEventListener('click', e => { const a = e.target.closest?.('a[href="#/new"][data-sheet]'); if (!a || state.status?.readonly) return; e.preventDefault(); openTradeSheet({}); });
