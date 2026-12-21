@@ -235,7 +235,7 @@ function holdings(){
   const cardOf = p => {
     const share = mv && p.marketValue != null ? p.marketValue / mv : null, ch = p.change;
     return `<a class="hcard" href="#/stock/${enc(p.account)}/${enc(p.symbol)}">
-      <div class="hhead"><span class="hname">${sym(p.symbol, p.name)}${state.account === 'all' ? `<small class="tag">${escape(p.account)}</small>` : ''}</span><span class="hprice ${tone(ch)}">${priceFmt(p.price)}</span><span class="hchg ${tone(ch)}">${ch == null ? '<span class="na">—</span>' : `${ch > 0 ? '▲' : ch < 0 ? '▼' : ''}${priceFmt(Math.abs(ch))}（${pct(Math.abs(p.changePct))}）`}</span></div>
+      <div class="hhead"><span class="hname">${sym(p.symbol, p.name)}${state.account === 'all' ? `<small class="tag">${escape(p.account)}</small>` : ''}</span><span class="hprice ${tone(ch)}">${priceFmt(p.price)}</span><span class="hchg ${tone(ch)}">${ch == null ? '<span class="na">—</span>' : `${ch > 0 ? '▲' : ch < 0 ? '▼' : ''}${priceFmt(Math.abs(ch))}（${pct(Math.abs(p.changePct))}）`}</span><span class="havg"><span class="hl">成本均價</span> <b>${p.Q ? priceFmt(p.average) : '—'}</b></span></div>
       <div class="hgrid"><span class="hl">庫存／市值（占比）</span><span class="hl">損益試算</span><span class="hl">年化／報酬率</span>
       <span class="hv">${int(p.Q)} 股<br>${int(p.marketValue)} <small>(${pct(share)})</small></span><span class="hv big">${p.unrealized == null ? '<span class="na">—</span>' : sInt(p.unrealized)}</span><span class="hv">${sPct(p.annualized)}<br>${sPct(p.returnRate)}</span></div></a>`;
   };
@@ -317,6 +317,7 @@ const ICON = {
   share: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7.5 7.5L12 3l4.5 4.5M8 10H5v11h14V10h-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12.5l5 5 10-11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'};
 // *年化/報酬率：「年化 / 報酬率%」，年化算不出來（持有不到 1 天、虧損超過 50% 年化）顯示「-」
 const annRet = (ann, ret) => ret == null ? '<span class="na">—</span>' : `<span class="${tone(ret)}">${ann == null ? '-' : (ann * 100).toFixed(2)} / ${(ret * 100).toFixed(2)}%</span>`;
@@ -339,7 +340,8 @@ async function stock(parts) {
   const ro = !!state.status?.readonly;
   const actions = `<div class="sacts" role="group" aria-label="操作">${ro ? '' : `<button type="button" class="sact" data-act="edit" aria-label="編輯">${ICON.edit}</button>`}<button type="button" class="sact" data-act="share" aria-label="分享">${ICON.share}</button>${ro ? '' : `<button type="button" class="sact" data-act="add" aria-label="新增">${ICON.plus}</button>`}</div>`;
   const lots = (s.lots || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const lotCard = l => `<div class="lot"><span class="ll">損益試算</span><span class="ll">*年化/報酬率</span><span class="lv ${tone(l.pnl)}">${l.pnl == null ? '<span class="na">—</span>' : int(l.pnl)}</span><span class="lv">${annRet(l.ann, l.ret)}</span>
+  const lotTools = l => ro || !l.id ? '' : `<div class="lot-head"><span class="lot-title">${escape(l.type)}・${escape(l.date)}</span><span class="lot-tools"><button type="button" class="lot-btn" data-lot-edit="${escape(l.id)}" title="編輯這筆交易" aria-label="編輯這筆交易：${escape(l.date)} ${escape(l.type)} ${int(l.orig)} 股">${ICON.edit}<span>編輯</span></button><button type="button" class="lot-btn danger" data-lot-void="${escape(l.id)}" title="刪除（作廢）這筆交易" aria-label="刪除（作廢）這筆交易：${escape(l.date)} ${escape(l.type)} ${int(l.orig)} 股">${ICON.trash}<span>刪除</span></button></span></div>`;
+  const lotCard = l => `<div class="lot">${lotTools(l)}<span class="ll">損益試算</span><span class="ll">*年化/報酬率</span><span class="lv ${tone(l.pnl)}">${l.pnl == null ? '<span class="na">—</span>' : int(l.pnl)}</span><span class="lv">${annRet(l.ann, l.ret)}</span>
    <span class="ll">庫存股數</span><span class="ll">持有成本</span><span class="lv">${int(l.qty)}${l.qty !== l.orig ? `<small>／原 ${int(l.orig)}</small>` : ''}</span><span class="lv">${int(l.cost)}</span>
    <span class="ll">成交價格</span><span class="ll">成交日期</span><span class="lv">${priceFmt(l.price)}</span><span class="lv">${escape(l.date)}</span>
    <span class="ll">交易類型</span><span class="ll">手續費</span><span class="lv">${escape(l.type)}</span><span class="lv">${int(l.commission)}</span></div>`;
@@ -351,12 +353,41 @@ async function stock(parts) {
    ${p && lots.length && lotQ !== p.Q ? `<p class="notes">批次股數合計 ${int(lotQ)} 股，帳本為 ${int(p.Q)} 股（分割、減資或手動調整未反映在批次上），以帳本為準。</p>` : ''}
    <div class="notes"><p>每張卡片是一筆尚未賣完的買進（或配股）。賣出時依先進先出（FIFO）從最早的批次扣股數，與券商庫存明細相同；部分賣出的批次顯示剩下的股數（括號內為原始股數），持有成本與手續費按剩下的比例計算。</p><p>上方「持有成本」「庫存損益」用帳本的移動平均成本，和各批次加總可能差幾元。損益試算已扣預估賣出手續費與證交稅。</p></div></section>`;
   bindBack('list');
+  app.querySelectorAll('[data-lot-edit]').forEach(b => b.onclick = () => lotEdit(b.dataset.lotEdit, {account, symbol}));
+  app.querySelectorAll('[data-lot-void]').forEach(b => b.onclick = () => lotVoid(b.dataset.lotVoid, {account, symbol}));
   app.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
     const act = b.dataset.act;
     if (act === 'add') openTradeSheet({account, symbol, name, side: '買'});
     else if (act === 'share') shareStock(name, p, s.quote);
     else if (act === 'edit') editPicker(s.events || [], name);
   });
+}
+
+// 庫存明細卡片上的「編輯」「刪除」：就地開底部視窗；編輯＝追加 corrects 更正紀錄、刪除＝追加作廢墓碑（原紀錄一律保留）。儲存後重新讀帳本並留在這檔的庫存明細。
+function lotLabel(e) { return [(e.datetime || '').slice(0, 10), e.action, e.quantity != null ? int(e.quantity) + ' ' + (e.unit || '股') : '', e.price != null ? '@ ' + priceFmt(e.price) : ''].filter(Boolean).join(' '); }
+async function lotDone(msg, {account, symbol}, voided) {
+  closeSheet(); await load();
+  if (voided) { const p = (state.ledger?.positions || []).find(x => x.account === account && x.symbol === symbol); if (!p || !(p.Q > 0)) location.hash = '#/holdings'; }
+  toast(msg);
+}
+function lotEdit(id, ctx) {
+  const e = state.entries.find(x => x.id === id); if (!e) { toast('找不到這筆紀錄，請重新整理'); return; }
+  const o = openSheet({title: '編輯這筆交易', ok: false, body: '<div class="sheet-pad lot-sheet">' + editForm(e) + '</div>'});
+  const form = o.querySelector('.inline-edit'), status = form.querySelector('.form-status'), box = form.querySelector('.void-confirm');
+  const busy = on => form.querySelectorAll('button').forEach(b => b.disabled = on);
+  form.querySelector('[data-cancel]').onclick = closeSheet;
+  form.querySelector('[data-void-start]').onclick = () => { box.hidden = false; box.querySelector('textarea').focus(); };
+  form.querySelector('[data-void-cancel]').onclick = () => { box.hidden = true; };
+  form.querySelector('[data-void-confirm]').onclick = async () => { const reason = box.querySelector('textarea').value.trim(); if (!reason) { status.textContent = '請填寫作廢原因'; return; } busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已作廢（原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
+  form.onsubmit = async event => { event.preventDefault(); let payload; try { payload = editPayload(e, form); } catch (err) { status.textContent = err.message; return; } if (!Object.keys(payload).length) { status.textContent = '沒有變更'; return; } busy(true); status.textContent = '儲存中…'; try { await api('/api/entries/' + enc(id) + '/amend', payload); await lotDone('已儲存更正', ctx, false); } catch (err) { status.textContent = err.message; busy(false); } };
+}
+function lotVoid(id, ctx) {
+  const e = state.entries.find(x => x.id === id); if (!e) { toast('找不到這筆紀錄，請重新整理'); return; }
+  const o = openSheet({title: '刪除（作廢）這筆交易？', ok: false, body: '<div class="inline-edit lot-void"><p class="lot-void-sum"><b>' + escape(lotLabel(e)) + '</b></p><p class="warning">作廢後這筆不再計入帳務（庫存、成本、損益都會重算），但原紀錄與更正歷史都會保留。確定要作廢嗎？</p><label>作廢原因（必填）<textarea name="void_reason" rows="2"></textarea></label><p role="status" class="form-status"></p><div class="actions edit-buttons"><button type="button" class="danger" data-void-confirm>確認作廢</button><button type="button" data-void-cancel>不要作廢</button></div></div>'});
+  const status = o.querySelector('.form-status'), ta = o.querySelector('textarea'), busy = on => o.querySelectorAll('button').forEach(b => b.disabled = on);
+  o.querySelector('[data-void-cancel]').onclick = closeSheet;
+  o.querySelector('[data-void-confirm]').onclick = async () => { const reason = ta.value.trim(); if (!reason) { status.textContent = '請填寫作廢原因'; ta.focus(); return; } busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已作廢（原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
+  setTimeout(() => ta.focus(), 250);
 }
 // 分享：只分享自己選的摘要文字（手機叫出系統分享選單；不支援就複製到剪貼簿）
 async function shareStock(name, p, q) {

@@ -37,7 +37,7 @@ function start(backend,store){document.body.classList.remove('gate');
  if(useDay){try{sessionStorage.setItem('account','all');}catch{}}mountSwitcher();applyBookChrome();
  if(useDay)document.querySelector('.demo-banner.daytrade-banner')?.remove();
  if(store.kind==='demo'&&!document.querySelector('.demo-banner'))document.querySelector('header').insertAdjacentHTML('afterend','<div class="demo-banner">示範模式：全部是假資料，寫入只留在這個分頁，重新整理就還原。</div>');
- if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();initSync();startPriceTimer();}
+ if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();initSync();initVersionCheck();startPriceTimer();}
 // ---------- 同步 Owen 紀錄（IVY-8）----------
 // 一個函式 runSync 服務所有觸發：開啟／登入、切換帳本（會重新載入）、回到分頁、每 5 分鐘、手動按鈕。
 const OTHER={main:'daytrade',daytrade:'main'};
@@ -95,6 +95,10 @@ async function runSync(trigger='manual',opt={}){if(!books||sync.busy)return null
  Object.assign(sync.sums,res);sync.busy=false;sync.finishedAt=Date.now();
  try{if(res[cur]?.merged)await g.ledgerReload();}catch{}
  renderSync();refreshBanner();if(!opt.quiet)announce(res,cur,trigger);return res;}
+function initVersionCheck(){const meta=document.querySelector('meta[name="app-version"]'),cur=meta&&meta.content;if(!cur||!g.fetch)return;let last=0,shown=false;
+ const show=ver=>{if(shown)return;shown=true;const bar=document.createElement('div');bar.className='update-bar';bar.setAttribute('role','status');bar.innerHTML='<span>拾股有新版本</span><button type="button">立即更新</button>';bar.querySelector('button').onclick=()=>{const u=new URL(location.href);u.searchParams.set('v',ver);location.replace(u.toString());};document.body.prepend(bar);};
+ const check=async()=>{const now=Date.now();if(now-last<60000)return;last=now;try{const r=await g.fetch('./version.json?t='+now,{cache:'no-store'});if(!r.ok)return;const j=await r.json();if(j&&j.version&&j.version!==cur)show(j.version);}catch{}};
+ check();g.addEventListener('focus',check);setInterval(check,10*60*1000);}
 function initSync(){sync.sums={};renderSync();runSync('start');
  if(sync.wired)return;sync.wired=true;
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)runSync('focus');});

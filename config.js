@@ -7,5 +7,5 @@ window.STOCK_LEDGER_CONFIG={
  "priceBase": "./data/prices/",
  "intradayBase": "https://raw.githubusercontent.com/m60319-ux/stock-ledger-app/intraday/",
  "priceRelayUrl": "",
- "builtAt": "2026-12-21T03:10:49.440Z"
+ "builtAt": "2026-12-21T06:55:36.351Z"
 };
