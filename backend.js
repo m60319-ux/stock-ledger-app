@@ -71,7 +71,7 @@ function closedDates(cal){if(!cal)return [];return Object.values(cal.closed||{})
 const canon=v=>Array.isArray(v)?'['+v.map(canon).join(',')+']':v&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}':JSON.stringify(v);
 // ledgerCheck（選用，當沖帳本用）：'daytrade' → 只收 ledger 為 "daytrade" 的行；'main' → 不收 ledger 為 "daytrade" 的行（放錯收件匣的不當沖紀錄不合併）。
 function planInboxMerge(journalText,inboxText,{schema,validateEntry,ledgerCheck=null}={}){
- const out={lines:'',merged:[],already:0,duplicateImport:[],conflicts:[],invalid:[],total:0};
+ const out={lines:'',merged:[],already:0,duplicateImport:[],conflicts:[],invalid:[],wrongLedger:[],total:0};
  if(!inboxText)return out;
  const byId=new Map(),keys=new Set();
  for(const raw of String(journalText||'').split('\n')){if(!raw.trim())continue;let e;try{e=JSON.parse(raw);}catch{continue;}if(e&&e.id!=null)byId.set(String(e.id),canon(e));if(e&&e.import_key!=null&&!e.corrects)keys.add(e.import_key);}
@@ -81,13 +81,18 @@ function planInboxMerge(journalText,inboxText,{schema,validateEntry,ledgerCheck=
   if(!e||typeof e!=='object'||Array.isArray(e)){out.invalid.push({line,reason:'不是物件'});return;}
   if(typeof e.id!=='string'||!e.id.trim()){out.invalid.push({line,reason:'缺少 id'});return;}
   const id=e.id,c=canon(e);
-  if(ledgerCheck==='daytrade'&&e.ledger!=='daytrade'){out.invalid.push({line,id,reason:'不是當沖帳本的紀錄（缺少 "ledger":"daytrade"），未合併'});return;}
-  if(ledgerCheck==='main'&&e.ledger==='daytrade'){out.invalid.push({line,id,reason:'這是當沖帳本的紀錄（ledger: daytrade），應放 owen-daytrade-inbox.jsonl，未合併'});return;}
+  // 放錯帳本的紀錄不是壞行：單獨計算（wrongLedger），不合併、不算 invalid。belongs＝這行屬於哪個帳本。
+  if(ledgerCheck==='daytrade'&&e.ledger!=='daytrade'){out.wrongLedger.push({line,id,belongs:'main'});return;}
+  if(ledgerCheck==='main'&&e.ledger==='daytrade'){out.wrongLedger.push({line,id,belongs:'daytrade'});return;}
   if(byId.has(id)){if(byId.get(id)===c)out.already++;else out.conflicts.push({line,id,reason:'帳本已有同 id 但內容不同'});return;}
   if(schema&&validateEntry){const errs=validateEntry(e,schema);if(errs.length){out.invalid.push({line,id,reason:'不符 schema：'+errs.slice(0,3).join('；')});return;}}
   if(e.import_key!=null&&!e.corrects&&keys.has(e.import_key)){out.duplicateImport.push({line,id,import_key:e.import_key});return;}
   byId.set(id,c);if(e.import_key!=null&&!e.corrects)keys.add(e.import_key);out.merged.push(id);out.lines+=raw+'\n';});
  return out;}
+// 依內容判斷收件匣屬於哪個帳本：每一行有效紀錄都有 "ledger":"daytrade" → daytrade；都沒有 → main；混在一起 → mixed；沒有任何有效紀錄 → unknown
+function detectInboxLedger(text){let day=0,main=0,bad=0;for(const raw of String(text||'').split('\n')){const s=raw.replace(/\r$/,'');if(!s.trim())continue;let e;try{e=JSON.parse(s);}catch{bad++;continue;}if(!e||typeof e!=='object'||Array.isArray(e)||typeof e.id!=='string'){bad++;continue;}if(e.ledger==='daytrade')day++;else main++;}
+ return {ledger:day&&!main?'daytrade':main&&!day?'main':day&&main?'mixed':'unknown',daytrade:day,main,bad};}
+const SHORT=(m,n=160)=>String(m??'').replace(/\s+/g,' ').slice(0,n);
 // ---------- 後端 ----------
 function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
  let cache=null;
@@ -134,9 +139,12 @@ function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
  }
  // 讀取 store 的收件匣（或使用者選的追加檔），在版本檢查下冪等合併。
  let lastMerge=null;
- async function mergeText(inboxText,source){const core=C();await snapshot();const schema=core.config.json(FILES.schema);let plan=null;
-  await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry,ledgerCheck});return {lines:plan.lines,result:plan};});
-  invalidate();const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
+ async function mergeText(inboxText,source){const core=C();const snap0=await snapshot();const schema=core.config.json(FILES.schema);let plan=null;
+  // 空的收件匣：不用再下載一次帳本
+  if(!String(inboxText||'').trim()){plan=planInboxMerge('',inboxText);plan.ledgerLines=snap0.loaded.entries.length;const {lines:l0,...rep0}=plan;lastMerge={...rep0,source,at:new Date().toISOString()};return lastMerge;}
+  await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry,ledgerCheck});plan.ledgerLines=String(base||'').split('\n').filter(l=>l.trim()).length+plan.merged.length;return {lines:plan.lines,result:plan};});
+  if(plan.merged.length)invalidate(); // 沒有新紀錄就不用重讀帳本
+  const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}
  // ---------- 連結的 Owen 收件匣（Owen 用自己的連接器建立、Kay 用選檔視窗授權給本 App；網站只讀不寫）----------
@@ -149,14 +157,45 @@ function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
  async function linkInbox(id,name){if(typeof id!=='string'||!id)throw fail('檔案 ID 無效');const {ids,meta}=await linkedConf();
   await saveAppSettingsPatch({ownerInboxIds:[...new Set([...ids,id])],ownerInboxMeta:{...meta,[id]:{name:name||null,linked_at:C().config.nowISO()}}});}
  async function unlinkInbox(id){const {ids,meta}=await linkedConf(),m={...meta};delete m[id];await saveAppSettingsPatch({ownerInboxIds:ids.filter(x=>x!==id),ownerInboxMeta:m});linkedStatus=linkedStatus.filter(x=>x.id!==id);}
+ // ---------- 同步（開啟、切換帳本、回到分頁、定時、手動按鈕共用）----------
+ // 讀網站建立的收件匣與所有連結的 Owen 收件匣，依 id 合併；回傳彙總，並（盡力）更新同步狀態檔 sync-status.json（只放筆數／時間，沒有金額、價格、股票名稱）。
+ let lastSummary=null,statusSig='',statusAt=0,prevStatus,syncing=null;
+ const cnt=(r,k)=>Array.isArray(r[k])?r[k].length:(r[k]||0);
+ async function syncAll({trigger='manual'}={}){if(syncing)return syncing;syncing=(async()=>{
+  const parts=[];
+  try{await store.ensureInbox?.();const r=await mergeInbox();if(r)parts.push({id:store.ids?.['inbox-owen']||null,name:'inbox-owen.jsonl',linked:false,ok:true,report:r});}
+  catch(e){parts.push({id:null,name:'inbox-owen.jsonl',linked:false,ok:false,error:SHORT(e.message)});}
+  try{for(const x of await mergeLinked())parts.push({id:x.id,name:x.name,linked:true,ok:x.ok,report:x.report,error:x.ok?null:SHORT(x.error),relink:!!x.relink});}
+  catch(e){parts.push({id:null,name:'（連結的收件匣）',linked:true,ok:false,error:SHORT(e.message)});}
+  const ok=parts.filter(p=>p.ok),bad=parts.filter(p=>!p.ok),linked=parts.filter(p=>p.linked);
+  const sumOf=k=>ok.reduce((n,p)=>n+cnt(p.report,k),0);
+  const agg={merged:sumOf('merged'),already:sumOf('already'),wrongLedger:sumOf('wrongLedger'),invalid:sumOf('invalid'),conflicts:sumOf('conflicts'),duplicateImport:sumOf('duplicateImport')};
+  const hasSource=linked.length>0||ok.some(p=>!p.linked&&p.report.total>0);
+  const status=bad.length?'error':hasSource?'ok':'unlinked';
+  const primary=linked[0]||ok.find(p=>!p.linked&&p.report.total>0)||null;
+  const lastOk=[...ok].reverse().find(p=>p.report.ledgerLines!=null);
+  const ledgerLines=lastOk?lastOk.report.ledgerLines:(await snapshot()).loaded.entries.length;
+  const at=C().config.nowISO();
+  const sum={trigger,at,status,...agg,ledgerLines,inboxTotalLines:ok.reduce((n,p)=>n+(p.report.total||0),0),linkedCount:linked.length,error:bad.length?bad[0].error:null,relink:bad.some(p=>p.relink),parts};
+  // 同步狀態檔：每次開啟／手動一定寫；定時／回到分頁只在內容有變或超過 10 分鐘才寫，避免一直打 Drive
+  if(store.saveSyncStatus){try{
+   if(prevStatus===undefined)prevStatus=(await store.loadSyncStatus?.().catch(()=>null))||null;
+   const mergedNow=agg.merged>0;
+   const doc={schemaVersion:1,ledger:ledgerCheck==='daytrade'?'daytrade':'main',lastSyncAt:at,lastMergeCount:agg.merged,lastMergedAt:mergedNow?at:(prevStatus?.lastMergedAt??null),totalLedgerLines:ledgerLines,
+    inboxFileId:primary?.id||null,inboxFileName:primary?.name||null,inboxTotalLines:sum.inboxTotalLines,alreadyCount:agg.already,wrongLedgerCount:agg.wrongLedger,invalidCount:agg.invalid,conflictCount:agg.conflicts,status,error:sum.error,
+    inboxes:parts.filter(p=>p.linked||p.report?.total>0).map(p=>({fileId:p.id,fileName:p.name,linked:p.linked,ok:p.ok,totalLines:p.report?.total??null,merged:p.report?cnt(p.report,'merged'):null,already:p.report?.already??null,wrongLedger:p.report?cnt(p.report,'wrongLedger'):null,invalid:p.report?cnt(p.report,'invalid'):null,conflict:p.report?cnt(p.report,'conflicts'):null,error:p.error||null}))};
+   const {lastSyncAt,...rest}=doc,sig=JSON.stringify(rest),fresh=trigger==='start'||trigger==='manual';
+   if(fresh||sig!==statusSig||Date.now()-statusAt>600000){await store.saveSyncStatus(doc);statusSig=sig;statusAt=Date.now();prevStatus=doc;sum.statusWritten=true;}
+  }catch(e){sum.statusError=SHORT(e.message);}}
+  lastSummary=sum;return sum;})().finally(()=>{syncing=null;});return syncing;}
  async function saveSettings(text){const r=await store.saveSettings(text);invalidate();return r;}
  async function saveAppSettingsPatch(patch){await store.saveAppSettings({...(await snapshot()).d.appSettings,...patch,updated_at:C().config.nowISO()});invalidate();}
  async function saveExcluded(list){await store.saveAppSettings({...(await snapshot()).d.appSettings,excluded:list,updated_at:C().config.nowISO()});invalidate();}
- return {api,invalidate,exportFile,saveExcluded,saveSettings,saveAppSettingsPatch,mergeLinked,linkInbox,unlinkInbox,linkedConf,get linkedStatus(){return linkedStatus;},prices,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
+ return {api,invalidate,exportFile,saveExcluded,saveSettings,saveAppSettingsPatch,mergeLinked,linkInbox,unlinkInbox,linkedConf,syncAll,get lastSummary(){return lastSummary;},get ledgerKind(){return ledgerCheck==='daytrade'?'daytrade':'main';},get linkedStatus(){return linkedStatus;},prices,snapshot,mergeInbox,mergeText,get lastMerge(){return lastMerge;}};
 }
 // ---------- 記憶體儲存（示範模式與測試）：與 Drive 相同的只追加語意 ----------
 function createMemoryStore({journalText='',settings,schema,template,vocab,appSettings={excluded:[]},inboxText=null,label='示範模式（假資料）'}){
- const st={journalText,version:1,appSettings},linked=new Map();
+ const st={journalText,version:1,appSettings,syncStatus:null},linked=new Map();
  return {kind:'demo',label,fileName:'demo-journal.jsonl',
   async load(){return {journalText:st.journalText,settings,schema,template,vocab,appSettings:st.appSettings};},
   async append(build){const base=st.journalText,{lines,result}=await build(base);if(lines){if(st.journalText!==base)throw fail('帳本已被其他裝置修改，請重試',409);st.journalText=base+(base&&!base.endsWith('\n')?'\n':'')+lines;st.version++;}return result;},
@@ -164,10 +203,11 @@ function createMemoryStore({journalText='',settings,schema,template,vocab,appSet
   async saveSettings(text){settings=JSON.parse(text);st.hasSettings=true;return {created:true};},
   async info(){return {journal:{createdTime:null,modifiedTime:null,bytes:null},hasSettings:!!st.hasSettings,email:null,name:null};},
   async loadInbox(){return inboxText==null?null:{name:'inbox-owen.jsonl（示範）',id:'demo',text:inboxText};},
+  async saveSyncStatus(v){st.syncStatus=v;return {created:false};},async loadSyncStatus(){return st.syncStatus;},
   // 示範：Owen 自己建立、Kay 用選檔視窗連結的收件匣（只讀）
   addLinked(id,name,text){linked.set(id,{name,text});},
   async loadLinked(id){const f=linked.get(id);if(!f)throw fail('Google Drive 錯誤 404：找不到檔案或沒有權限',404);return {id,name:f.name,text:f.text};},
   get text(){return st.journalText;}};
 }
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,closedDates,REFRESH_MODES});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,detectInboxLedger,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,closedDates,REFRESH_MODES});
 })(typeof globalThis!=='undefined'?globalThis:window);

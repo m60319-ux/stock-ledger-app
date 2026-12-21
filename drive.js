@@ -20,7 +20,8 @@ function createDriveClient({getToken,fetchImpl=g.fetch?.bind(g),onAuthError}){
   return as==='bytes'?r.arrayBuffer().then(b=>new Uint8Array(b)):as==='text'?r.text():as==='none'?null:r.json();}
  const q=s=>encodeURIComponent(s);
  return {
-  list:query=>req(`${API}/files?q=${q(query)}&spaces=drive&pageSize=100&fields=${q('files('+META+')')}`).then(x=>x.files||[]),
+  // 跟著 nextPageToken 讀完所有頁（每天的備份檔也算 App 檔案，超過 100 個時不能漏掉帳本）
+  list:async query=>{const out=[];let tok='';for(let i=0;i<30;i++){const x=await req(`${API}/files?q=${q(query)}&spaces=drive&pageSize=100&fields=${q('nextPageToken,files('+META+')')}${tok?'&pageToken='+q(tok):''}`);out.push(...(x.files||[]));tok=x.nextPageToken;if(!tok)break;}return out;},
   meta:id=>req(`${API}/files/${id}?fields=${q(META)}`),
   download:id=>req(`${API}/files/${id}?alt=media`,{cache:'no-store'},'text'),
   downloadBytes:id=>req(`${API}/files/${id}?alt=media`,{cache:'no-store'},'bytes'),
@@ -33,17 +34,45 @@ function createDriveClient({getToken,fetchImpl=g.fetch?.bind(g),onAuthError}){
   copy:(id,name,parent)=>req(`${API}/files/${id}/copy?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parents:[parent],appProperties:{[TAG]:'1',[ROLE]:'backup'}})})
  };
 }
-// 找出本 App 在 Drive 建立的檔案（依 appProperties 的角色）
-async function discover(drive){const files=await drive.list(`appProperties has { key='${TAG}' and value='1' } and trashed=false`);const by={};
- for(const f of files){const role=f.appProperties?.[ROLE];if(!role||role==='backup')continue;(by[role]??=[]).push(f);}
- for(const k of Object.keys(by))by[k].sort((a,b)=>String(b.modifiedTime).localeCompare(String(a.modifiedTime)));
- return {ids:Object.fromEntries(Object.entries(by).map(([k,v])=>[k,v[0].id])),duplicates:Object.entries(by).filter(([,v])=>v.length>1).map(([k])=>k)};}
+// 找出本 App 在 Drive 建立的檔案（依 appProperties 的角色），並依「所在資料夾」分開：
+// 波段／長期帳本只用波段資料夾（拾股）裡的檔案；當沖帳本只用當沖資料夾（拾股／當沖）裡的檔案。
+// 不分資料夾、只看「最新修改」會讓當沖的 app-settings.json／inbox-owen.jsonl 蓋掉波段的（2026-12 同步中斷的原因）。
 const ROLES=['journal','settings','schema','template','vocab','app'];
-const INBOX='inbox-owen';
+const INBOX='inbox-owen',SYNC='sync-status';
 // 當沖獨立帳本（IVY-6）：放在「拾股／當沖」子資料夾，角色名稱都加 daytrade- 前綴，和原本的帳本完全分開。
-const DT={folder:'daytrade-folder',journal:'daytrade-journal',settings:'daytrade-settings',app:'daytrade-app',[INBOX]:'daytrade-'+INBOX};
-const DT_NAMES={[DT.journal]:'daytrade-journal.jsonl',[DT.settings]:'daytrade-settings.json',[DT.app]:'daytrade-app-settings.json',[DT[INBOX]]:'daytrade-inbox-owen.jsonl'};
+const DT={folder:'daytrade-folder',journal:'daytrade-journal',settings:'daytrade-settings',app:'daytrade-app',[INBOX]:'daytrade-'+INBOX,sync:'daytrade-'+SYNC};
+const DT_NAMES={[DT.journal]:'daytrade-journal.jsonl',[DT.settings]:'daytrade-settings.json',[DT.app]:'daytrade-app-settings.json',[DT[INBOX]]:'daytrade-inbox-owen.jsonl',[DT.sync]:'daytrade-sync-status.json'};
+const NAMES={journal:'journal.jsonl',settings:'settings.json',schema:'schema.json',template:'template.json',vocab:'vocab.json',app:'app-settings.json',[INBOX]:'inbox-owen.jsonl',sync:'sync-status.json'};
+// 兩個帳本各自的「網站設定檔／網站建立的收件匣／同步狀態檔」角色與檔名
+const MAIN_ROLES={app:'app',appName:NAMES.app,inbox:INBOX,inboxName:NAMES[INBOX],sync:SYNC,syncName:NAMES.sync};
+const DT_ROLES={app:DT.app,appName:DT_NAMES[DT.app],inbox:DT[INBOX],inboxName:DT_NAMES[DT[INBOX]],sync:DT.sync,syncName:DT_NAMES[DT.sync]};
 const DT_DEFAULT_CAPITAL=0;
+const newestFirst=(a,b)=>String(b.modifiedTime).localeCompare(String(a.modifiedTime));
+async function discover(drive){const files=await drive.list(`appProperties has { key='${TAG}' and value='1' } and trashed=false`);
+ const by={};for(const f of files){const role=f.appProperties?.[ROLE];if(!role||role==='backup')continue;(by[role]??=[]).push(f);}
+ for(const k of Object.keys(by))by[k].sort(newestFirst);
+ const parent=f=>f.parents?.[0]||null,inDir=(list,dir)=>dir?list.filter(f=>parent(f)===dir):list;
+ const ids={},duplicates=[],extras=[];
+ // 波段資料夾＝最新的 journal 所在的資料夾；沒有 journal 時退回角色 folder
+ const mainDir=by.journal?.[0]?parent(by.journal[0]):(by.folder?.[0]?.id||null);
+ // 當沖資料夾＝角色 daytrade-folder（優先在波段資料夾底下的那個）；沒有時用 daytrade-journal 所在的資料夾
+ const dtFolders=by[DT.folder]||[];
+ const dtDir=(dtFolders.find(f=>parent(f)===mainDir)||dtFolders[0])?.id||(by[DT.journal]?.[0]?parent(by[DT.journal][0]):null);
+ const take=(key,list,{critical=false}={})=>{if(!list.length)return;ids[key]=list[0].id;if(list.length>1){if(critical)duplicates.push(key);for(const f of list.slice(1))extras.push({key,id:f.id,name:f.name,modifiedTime:f.modifiedTime,why:'older'});}};
+ for(const role of [...ROLES,INBOX,SYNC,'backups'])take(role,inDir(by[role]||[],mainDir),{critical:['journal','settings','schema','template','vocab'].includes(role)});
+ if(mainDir)ids.folder=mainDir;
+ if(ids[SYNC])ids.sync=ids[SYNC];
+ if(dtDir)ids[DT.folder]=dtDir;
+ if(dtDir){
+  take(DT.journal,inDir(by[DT.journal]||[],dtDir),{critical:true});take(DT.settings,inDir(by[DT.settings]||[],dtDir),{critical:true});take(DT.sync,inDir(by[DT.sync]||[],dtDir));
+  // 當沖資料夾裡舊版留下的 app-settings.json／inbox-owen.jsonl 也算當沖帳本的（取最新修改的一份，不再新建）
+  const legacy=(role,names)=>files.filter(f=>parent(f)===dtDir&&(f.appProperties?.[ROLE]===role||names.includes(f.name))).sort(newestFirst);
+  take(DT.app,legacy(DT.app,['app-settings.json',DT_NAMES[DT.app]]));
+  take(DT[INBOX],legacy(DT[INBOX],['inbox-owen.jsonl',DT_NAMES[DT[INBOX]]]));
+ }
+ // 其他資料夾裡、沒被選到的同角色檔案：只列出來（不影響使用）
+ for(const role of [...ROLES,INBOX,SYNC]){for(const f of by[role]||[]){if(f.id===ids[role]||extras.some(x=>x.id===f.id))continue;if(parent(f)===dtDir&&dtDir&&[ 'app',INBOX].includes(role))continue;extras.push({key:role,id:f.id,name:f.name,modifiedTime:f.modifiedTime,why:'other-folder'});}}
+ return {ids,duplicates:[...new Set(duplicates)],extras,folders:{main:mainDir,daytrade:dtDir}};}
 // 建立當沖帳本：子資料夾＋空白帳本＋設定（沿用波段帳本的費率，本金改為當沖起始資金、不分 ETF／富邦分類）＋網站設定＋網站建立的收件匣。
 // 起始資金 > 0 時寫一筆「入金」作為起始資金（id daytrade-capital-start）；之後在設定頁修改時以入金／出金追加差額，不改舊紀錄。
 async function createDaytradeLedger(drive,mainIds,{capital=DT_DEFAULT_CAPITAL,baseSettings={},now=()=>new Date()}={}){
@@ -60,8 +89,12 @@ async function createDaytradeLedger(drive,mainIds,{capital=DT_DEFAULT_CAPITAL,ba
  ids[DT[INBOX]]=(await drive.create(DT_NAMES[DT[INBOX]],DT[INBOX],folder.id,'')).id;
  return {ids,existed:false,capital:cap};}
 // 把 discover 的結果轉成當沖帳本的 store ids；沒有當沖帳本時回 null
-function daytradeIds(ids){if(!ids[DT.journal])return null;return {folder:ids[DT.folder]||ids.folder,backups:ids.backups,journal:ids[DT.journal],settings:ids[DT.settings],app:ids[DT.app],[INBOX]:ids[DT[INBOX]],schema:ids.schema,template:ids.template,vocab:ids.vocab};}
-const NAMES={journal:'journal.jsonl',settings:'settings.json',schema:'schema.json',template:'template.json',vocab:'vocab.json',app:'app-settings.json',[INBOX]:'inbox-owen.jsonl'};
+function daytradeIds(ids){if(!ids[DT.journal])return null;return {folder:ids[DT.folder]||ids.folder,backups:ids.backups,journal:ids[DT.journal],settings:ids[DT.settings],app:ids[DT.app],[INBOX]:ids[DT[INBOX]],sync:ids[DT.sync],schema:ids.schema,template:ids.template,vocab:ids.vocab};}
+// 當沖資料夾缺網站設定檔或收件匣時（例如建立流程中途中斷）補建一次；已有的（含舊版留下、被 discover 採用的）一律不再新建。
+async function ensureDaytradeFiles(drive,dtIds){const made=[];if(!dtIds||!dtIds.folder)return made;
+ if(!dtIds.app){const f=await drive.create(DT_NAMES[DT.app],DT.app,dtIds.folder,JSON.stringify({excluded:[],ledger:'daytrade'},null,2),'application/json');dtIds.app=f.id;made.push(DT_NAMES[DT.app]);}
+ if(!dtIds[INBOX]){const f=await drive.create(DT_NAMES[DT[INBOX]],DT[INBOX],dtIds.folder,'');dtIds[INBOX]=f.id;made.push(DT_NAMES[DT[INBOX]]);}
+ return made;}
 // 第一次使用：把本機檔案建立到 Drive「拾股」資料夾，下載回來比對行數與 SHA-256
 async function importToDrive(drive,{journalText,files={},appSettings={excluded:[]}},{onProgress=()=>{}}={}){
  if(typeof journalText!=='string')throw fail('請選擇 journal.jsonl');
@@ -76,9 +109,11 @@ async function importToDrive(drive,{journalText,files={},appSettings={excluded:[
  const localBytes=toBytes(journalText),back=await drive.downloadBytes(j.id),backText=new TextDecoder('utf-8',{ignoreBOM:true}).decode(back);
  const local={lines:lineCount(journalText),bytes:localBytes.length,sha256:await sha256(localBytes)},remote={lines:lineCount(backText),bytes:back.length,sha256:await sha256(back)};
  return {ids,local,remote,verified:local.lines===remote.lines&&local.bytes===remote.bytes&&local.sha256===remote.sha256};}
-function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new Date(),maxAttempts=4,backupPrefix=''}){
+function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new Date(),maxAttempts=4,backupPrefix='',roles=MAIN_ROLES}){
  const parseJSON=(t,name)=>{try{return JSON.parse(t);}catch{throw fail(name+' 不是有效的 JSON',422);}};
  let appVersion=null;
+ // 同一個分頁裡「建立檔案」只做一次（避免同時兩個動作各建一份）
+ const creating={};const createOnce=(k,fn)=>creating[k]??=fn().finally(()=>{delete creating[k];});
  async function load(){const out={};const jobs=ROLES.filter(r=>ids[r]).map(async r=>{out[r]=await drive.download(ids[r]);});await Promise.all(jobs);
   if(ids.app)appVersion=(await drive.meta(ids.app)).version;
   return {journalText:out.journal??'',settings:out.settings?parseJSON(out.settings,'settings.json'):defaults.settings,schema:out.schema?parseJSON(out.schema,'schema.json'):defaults.schema,template:out.template?parseJSON(out.template,'template.json'):defaults.template,vocab:out.vocab?parseJSON(out.vocab,'vocab.json'):defaults.vocab,appSettings:out.app?parseJSON(out.app,'app-settings.json'):{excluded:[]}};}
@@ -108,7 +143,7 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
  const stamp=()=>new Date(+now()+28800000).toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-');
  async function backupCopy(id,base){if(!ids.backups||!id)return null;return drive.copy(id,`${backupPrefix}${base}-${stamp()}.json`,ids.backups);}
  async function saveAppSettings(v){const text=JSON.stringify(v,null,2);
-  if(!ids.app){const f=await drive.create(NAMES.app,'app',ids.folder,text,'application/json');ids.app=f.id;appVersion=f.version;return;}
+  if(!ids.app){const f=await createOnce('app',()=>drive.create(roles.appName,roles.app,ids.folder,text,'application/json'));ids.app=f.id;appVersion=f.version;return;}
   const m=await drive.meta(ids.app);if(appVersion!=null&&String(m.version)!==String(appVersion))throw fail('設定已在其他裝置修改，請重新整理後再改',409);
   await backupCopy(ids.app,'app-settings');
   const r=await drive.update(ids.app,text,'application/json');appVersion=r.version;}
@@ -123,9 +158,14 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
  async function info(){const [m,user]=await Promise.all([drive.meta(ids.journal),drive.about?drive.about().catch(()=>null):null]);
   return {journal:{createdTime:m.createdTime||null,modifiedTime:m.modifiedTime||null,bytes:Number(m.size)||null},hasSettings:!!ids.settings,email:user?.emailAddress||null,name:user?.displayName||null};}
  // Owen 收件匣：網站只讀不寫（只有 Owen 追加）；舊帳本沒有時由網站建立空檔（drive.file 只能讀本 App 建立的檔案）
- async function ensureInbox(){if(ids[INBOX]||!ids.folder)return ids[INBOX]||null;const f=await drive.create(NAMES[INBOX],INBOX,ids.folder,'');ids[INBOX]=f.id;return f.id;}
- async function loadInbox(){if(!ids[INBOX])return null;return {name:NAMES[INBOX],id:ids[INBOX],text:await drive.download(ids[INBOX])};}
- return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,saveSettings,info,loadLinked,loadInbox,ensureInbox,ids};
+ async function ensureInbox(){if(ids[INBOX]||!ids.folder)return ids[INBOX]||null;const f=await createOnce('inbox',()=>drive.create(roles.inboxName,roles.inbox,ids.folder,''));ids[INBOX]=f.id;return f.id;}
+ // 同步狀態檔（給 Owen 看：有沒有同步進帳本）：只放筆數與時間，沒有金額、價格、股票名稱。固定更新同一個檔（沒有才建立一次），不備份、不做版本衝突檢查。
+ async function saveSyncStatus(v){const text=JSON.stringify(v,null,2);
+  if(!ids.sync){const f=await createOnce('sync',()=>drive.create(roles.syncName,roles.sync,ids.folder,text,'application/json'));ids.sync=f.id;return {created:true};}
+  await drive.update(ids.sync,text,'application/json');return {created:false};}
+ async function loadSyncStatus(){if(!ids.sync)return null;try{return JSON.parse(await drive.download(ids.sync));}catch{return null;}}
+ async function loadInbox(){if(!ids[INBOX])return null;return {name:roles.inboxName,id:ids[INBOX],text:await drive.download(ids[INBOX])};}
+ return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,saveSettings,info,loadLinked,loadInbox,ensureInbox,saveSyncStatus,loadSyncStatus,ids};
 }
 // 從 Google Drive 選來的檔案：依內容（必要時參考檔名）判斷是帳本還是設定檔。只讀、不改。
 function classifyImportFile(name,text){const n=String(name||'').toLowerCase(),t=String(text||'').replace(/^\uFEFF/,'');
@@ -153,5 +193,5 @@ function createMemoryDrive(){const files=new Map();let n=0,rev=0;
   about:async()=>({emailAddress:'示範帳號（假的 Drive）',displayName:'示範帳號'}),
   // 示範：使用者自己（或 Jason 用連接器）放進 Drive 的檔案，沒有本 App 的標記
   addUserFile:(name,text,parent)=>{const m=mk(name,{},parent?[parent]:[],text);return m;}};}
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDaytradeLedger,daytradeIds,DT,DT_NAMES,DT_DEFAULT_CAPITAL,createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{createDaytradeLedger,daytradeIds,ensureDaytradeFiles,MAIN_ROLES,DT_ROLES,SYNC,DT,DT_NAMES,DT_DEFAULT_CAPITAL,createDriveClient,createMemoryDrive,classifyImportFile,createDriveStore,importToDrive,discover,sha256,lineCount,decodeExact,NAMES,INBOX});
 })(typeof globalThis!=='undefined'?globalThis:window);

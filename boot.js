@@ -37,27 +37,75 @@ function start(backend,store){document.body.classList.remove('gate');
  if(useDay){try{sessionStorage.setItem('account','all');}catch{}}mountSwitcher();applyBookChrome();
  if(useDay)document.querySelector('.demo-banner.daytrade-banner')?.remove();
  if(store.kind==='demo'&&!document.querySelector('.demo-banner'))document.querySelector('header').insertAdjacentHTML('afterend','<div class="demo-banner">示範模式：全部是假資料，寫入只留在這個分頁，重新整理就還原。</div>');
- if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();mergeOnStart(backend,store);startPriceTimer();}
-// 啟動時合併 Owen 收件匣（冪等：同 id 不會重複寫入）；有合併、衝突或壞行時在畫面上方提示
-const fmtMerge=r=>`合併 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?'、重複匯入略過 '+r.duplicateImport.length+' 筆':''}${r.conflicts.length?'、衝突 '+r.conflicts.length+' 筆（未合併）':''}${r.invalid.length?'、壞行 '+r.invalid.length+' 筆（未合併）':''}`;
-function notice(html,warn){document.querySelector('.inbox-banner')?.remove();document.querySelector('header')?.insertAdjacentHTML('afterend',`<div class="inbox-banner${warn?' warn':''}" role="status">${html} <button type="button" class="link" onclick="this.parentNode.remove()">關閉</button></div>`);}
-async function mergeOnStart(backend,store){const msgs=[];let warn=false,reload=false;
- try{await store.ensureInbox?.();const r=await backend.mergeInbox();
-  if(r){reload||=r.merged.length>0;if(r.merged.length||r.conflicts.length||r.invalid.length){msgs.push(`Owen 收件匣：${esc(fmtMerge(r))}。`);warn||=!!(r.conflicts.length||r.invalid.length);}}}
- catch(e){msgs.push('Owen 收件匣合併失敗：'+esc(e.message));warn=true;}
- // 連結的 Owen 收件匣（Owen 自己建立的檔案）：每次開啟讀取並依 id 合併；讀不到（權限過期／檔案刪除）就請 Kay 重新選一次
- try{for(const x of await backend.mergeLinked()){
-   if(!x.ok){warn=true;msgs.push(x.relink?`讀不到 Owen 收件匣「${esc(x.name)}」：<b>請重新選一次 Owen 收件匣</b>（<a href="#/more?focus=owen">設定 › Owen 收件匣</a>）。`:`Owen 收件匣「${esc(x.name)}」讀取失敗：${esc(x.error)}`);continue;}
-   const r=x.report;reload||=r.merged.length>0;if(r.merged.length||r.conflicts.length||r.invalid.length){msgs.push(`Owen 收件匣「${esc(x.name)}」：${esc(fmtMerge(r))}。`);warn||=!!(r.conflicts.length||r.invalid.length);}}}
- catch(e){msgs.push('連結的 Owen 收件匣合併失敗：'+esc(e.message));warn=true;}
- if(reload)await g.ledgerReload();
- if(msgs.length)notice(msgs.join(' ')+(warn?' 詳情在「設定」頁。':''),warn);}
+ if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();initSync();startPriceTimer();}
+// ---------- 同步 Owen 紀錄（IVY-8）----------
+// 一個函式 runSync 服務所有觸發：開啟／登入、切換帳本（會重新載入）、回到分頁、每 5 分鐘、手動按鈕。
+const OTHER={main:'daytrade',daytrade:'main'};
+const SYNC_COOLDOWN=60e3,SYNC_EVERY=5*60e3;
+const sync={busy:false,sums:{},finishedAt:0,wired:false,dismissed:'',toastT:0};
+const bootNotes=[];let bootWarn=false;
+const bookName=b=>BOOK_LABEL[b]+'帳本';
+const tpeHM=ms=>{const t=new Date(ms+8*3600e3),p=n=>String(n).padStart(2,'0');return p(t.getUTCHours())+':'+p(t.getUTCMinutes());};
+// 合併結果的白話說明：放錯帳本的不是壞行，另外計算；壞行只指真正的格式錯誤
+const fmtMerge=(r,book=g.LedgerSession?.book||'main')=>{const wl=r.wrongLedger?.length||0,other=wl?BOOK_LABEL[r.wrongLedger[0].belongs||OTHER[book]]:'';
+ return `合併 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?'、重複匯入略過 '+r.duplicateImport.length+' 筆':''}${r.conflicts.length?'、衝突 '+r.conflicts.length+' 筆（未合併）':''}${wl?'、'+wl+' 筆是'+other+'帳本紀錄，已略過':''}${r.invalid.length?'、壞行 '+r.invalid.length+' 筆（格式錯誤，未合併）':''}`;};
+function notice(html,warn,tag){document.querySelector('.inbox-banner')?.remove();document.querySelector('header')?.insertAdjacentHTML('afterend',`<div class="inbox-banner${warn?' warn':''}" role="status"${tag?' data-tag="'+tag+'"':''}>${html} <button type="button" class="link" onclick="this.parentNode.remove()">關閉</button></div>`);return document.querySelector('.inbox-banner');}
+function syncText(){const cur=g.LedgerSession?.book||'main',s=sync.sums[cur];
+ if(sync.busy)return {t:'同步中…',c:'busy'};
+ if(!s)return {t:'尚未同步',c:''};
+ if(s.status==='unlinked')return {t:'未連結收件匣',c:'warn'};
+ if(s.status==='error')return {t:s.relink?'請重新選收件匣':'同步失敗',c:'error'};
+ const warn=s.wrongLedger||s.invalid||s.conflicts;
+ return {t:'已同步 Owen・'+tpeHM(Date.parse(s.at))+(warn?'・有提醒':''),c:warn?'warn':'ok'};}
+function renderSync(){const box=document.querySelector('.sync-box');if(!box)return;const x=syncText();
+ box.dataset.state=x.c;box.querySelector('.sync-text').textContent=x.t;const cur=sync.sums[g.LedgerSession?.book||'main'];box.querySelector('.sync-text').title=cur?.error||'';
+ const b=box.querySelector('.sync-btn');b.disabled=sync.busy;b.setAttribute('aria-busy',sync.busy?'true':'false');}
+function toast(msg,kind=''){let el=document.querySelector('.sync-toast');if(!el){document.body.insertAdjacentHTML('beforeend','<div class="sync-toast" role="status" aria-live="polite"></div>');el=document.querySelector('.sync-toast');}
+ el.textContent=msg;el.className='sync-toast show '+kind;clearTimeout(sync.toastT);sync.toastT=setTimeout(()=>el.classList.remove('show'),5000);}
+// 提醒區：放錯帳本、衝突、壞行、讀不到收件匣；同樣的內容關掉後不會每 5 分鐘又跳出來
+function syncIssues(){const out=[];let warn=false;
+ for(const book of ['main','daytrade']){const s=sync.sums[book];if(!s)continue;const lab=bookName(book),other=BOOK_LABEL[OTHER[book]];
+  for(const p of s.parts||[]){
+   if(!p.ok){warn=true;out.push(p.relink?`${lab}：讀不到 Owen 收件匣「${esc(p.name)}」，<b>請重新選一次</b>（<a href="#/more?focus=owen">設定 › Owen 收件匣</a>）。`:`${lab}：Owen 收件匣「${esc(p.name)}」讀取失敗：${esc(p.error)}`);continue;}
+   const r=p.report,wl=r.wrongLedger?.length||0;
+   if(wl){warn=true;out.push(wl===r.total?`${lab}：「${esc(p.name)}」這 ${wl} 筆是${other}帳本紀錄，已略過；請切換到${other}帳本同步（或到<a href="#/more?focus=owen">設定</a>一鍵移到${other}帳本）。`:`${lab}：「${esc(p.name)}」有 ${wl} 筆是${other}帳本紀錄，已略過。`);}
+   if(r.conflicts.length){warn=true;out.push(`${lab}：「${esc(p.name)}」有 ${r.conflicts.length} 筆和帳本內容衝突，未合併。`);}
+   if(r.invalid.length){warn=true;out.push(`${lab}：「${esc(p.name)}」有 ${r.invalid.length} 筆壞行（格式錯誤，未合併）。`);}}}
+ return {html:out.join('<br>'),warn};}
+function refreshBanner(){document.querySelector('.inbox-banner[data-tag="sync"]')?.remove();
+ const {html,warn}=syncIssues(),notes=bootNotes.splice(0),nw=bootWarn;bootWarn=false;
+ const all=[html,...notes].filter(Boolean).join('<br>');if(!all)return;if(html&&!notes.length&&html===sync.dismissed)return;
+ const el=notice(all+(warn?' 詳情在「設定」頁。':''),warn||nw,'sync');el?.querySelector('button.link')?.addEventListener('click',()=>{sync.dismissed=html;});}
+function announce(res,cur,trigger){const manual=trigger==='manual';const entries=Object.entries(res);const total=entries.reduce((n,[,s])=>n+(s.merged||0),0);
+ const errs=entries.filter(([,s])=>s.status==='error');let msg='',kind='';
+ if(total){const det=entries.length>1?'（'+entries.filter(([,s])=>s.merged).map(([b,s])=>BOOK_LABEL[b]+' '+s.merged+' 筆').join('、')+'）':'';msg='已從 Owen 同步 '+total+' 筆新紀錄'+det;kind='ok';}
+ else if(errs.length){if(manual||trigger==='start'){msg='同步失敗：'+(errs[0][1].error||'讀不到收件匣');kind='error';}}
+ else if(res[cur]?.status==='unlinked'){if(manual)msg='還沒連結 Owen 收件匣，請到「設定」連結一次';}
+ else if(manual)msg='目前已是最新（無新紀錄）';
+ if(msg)toast(msg,kind);}
+// trigger：start（開啟／登入／切換帳本後）、manual（按鈕）、focus（回到分頁／恢復網路）、interval（每 5 分鐘）。
+// 回到分頁與定時有冷卻（60 秒內剛同步過就略過、分頁在背景或沒網路就略過），不會一直打 Drive。
+async function runSync(trigger='manual',opt={}){if(!books||sync.busy)return null;
+ if((trigger==='focus'||trigger==='interval')&&(Date.now()-sync.finishedAt<SYNC_COOLDOWN||document.hidden||navigator.onLine===false))return null;
+ sync.busy=true;renderSync();
+ const cur=g.LedgerSession?.book||'main',res={};
+ for(const b of [cur,OTHER[cur]]){if(!books[b])continue;
+  try{res[b]=await books[b].backend.syncAll({trigger});}
+  catch(e){res[b]={status:'error',error:e.message,parts:[],merged:0,already:0,wrongLedger:0,invalid:0,conflicts:0,at:new Date().toISOString()};}}
+ Object.assign(sync.sums,res);sync.busy=false;sync.finishedAt=Date.now();
+ try{if(res[cur]?.merged)await g.ledgerReload();}catch{}
+ renderSync();refreshBanner();if(!opt.quiet)announce(res,cur,trigger);return res;}
+function initSync(){sync.sums={};renderSync();runSync('start');
+ if(sync.wired)return;sync.wired=true;
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)runSync('focus');});
+ g.addEventListener('focus',()=>runSync('focus'));g.addEventListener('online',()=>runSync('focus'));
+ setInterval(()=>runSync('interval'),SYNC_EVERY);}
 // ---------- 示範模式 ----------
 async function startDemo(){const d=await defaults(),[journalText,settings,app,inboxText]=await Promise.all([fetchText('./demo/journal.ndjson'),fetchJSON('./demo/settings.json'),fetchJSON('./demo/app-settings.json'),fetchText('./demo/inbox-owen.ndjson').catch(()=>null)]);
  const store=S().createMemoryStore({journalText,settings,schema:d.schema,template:d.template,vocab:d.vocab,appSettings:app,inboxText});
  const prices=S().createPriceSource('./demo/prices/',undefined,{intraday:'./demo/prices/intraday/'});
  const [dtJournal,dtInbox]=await Promise.all([fetchText('./demo/daytrade-journal.ndjson'),fetchText('./demo/owen-daytrade-inbox.ndjson').catch(()=>null)]);
- const dtStore=S().createMemoryStore({journalText:dtJournal,settings:(()=>{const x={...settings,accounts:{當沖:{initial_capital:300000}},initial_capital:300000};delete x.broker_account_group;return x;})(),schema:d.schema,template:d.template,vocab:d.vocab,appSettings:{excluded:[],ledger:'daytrade',daytradeCapital:300000},label:'示範模式（假資料・當沖帳本）'});
+ const dtStore=S().createMemoryStore({journalText:dtJournal,settings:(()=>{const x={...settings,accounts:{當沖:{initial_capital:300000}},initial_capital:300000};delete x.broker_account_group;return x;})(),schema:d.schema,template:d.template,vocab:d.vocab,appSettings:{excluded:[],ledger:'daytrade',daytradeCapital:300000},inboxText:dtInbox,label:'示範模式（假資料・當沖帳本）'});
  dtStore.fileName='daytrade-journal.jsonl';
  books={kind:'demo',main:{store,backend:S().createBackend({store,prices,now:()=>new Date(),ledgerCheck:'main'})},daytrade:{store:dtStore,backend:S().createBackend({store:dtStore,prices,now:()=>new Date(),ledgerCheck:'daytrade'})}};
  books.daytrade.demoInbox=dtInbox;
@@ -83,18 +131,23 @@ function signInScreen(msg=''){screen('signin',`<h1>拾股</h1><p>用 Google 帳�
 // ---------- 連上 Drive ----------
 let drive=null;
 async function openDrive(){if(!demoImport)drive=S().createDriveClient({getToken,onAuthError:()=>{token=null;}});g.__ledgerDrive=drive;screen('loading','<p>正在尋找 Google Drive 上的拾股帳本…</p>');
- const {ids,duplicates}=await S().discover(drive);
+ const {ids,duplicates,extras}=await S().discover(drive);
  if(!ids.journal)return importScreen();
  const defs=await defaults();
  const store=S().createDriveStore({drive,ids,defaults:defs,storage:demoImport?null:LS});if(demoImport)store.label='示範匯入（假的 Drive，只在這個分頁）';
  const prices=S().createPriceSource(CFG.priceBase||'./data/prices/',undefined,{intraday:CFG.intradayBase||null,pinStore});
  books={kind:demoImport?'demo-import':'drive',drive,ids,defs,main:{store,backend:S().createBackend({store,prices,now:()=>new Date(),ledgerCheck:'main'})},daytrade:null};
  const dtIds=S().daytradeIds(ids);
- if(dtIds){const ds=S().createDriveStore({drive,ids:dtIds,defaults:defs,storage:demoImport?null:LS,backupPrefix:'daytrade-'});ds.fileName='daytrade-journal.jsonl';ds.label=(demoImport?'示範匯入（假的 Drive）・':'Google Drive')+'當沖帳本';
+ if(dtIds){try{await S().ensureDaytradeFiles(drive,dtIds);}catch(e){console.warn('當沖設定檔補建失敗',e);}
+  const ds=S().createDriveStore({drive,ids:dtIds,defaults:defs,storage:demoImport?null:LS,backupPrefix:'daytrade-',roles:S().DT_ROLES});ds.fileName='daytrade-journal.jsonl';ds.label=(demoImport?'示範匯入（假的 Drive）・':'Google Drive')+'當沖帳本';
   books.daytrade={store:ds,backend:S().createBackend({store:ds,prices,now:()=>new Date(),ledgerCheck:'daytrade'})};}
  books.createDaytrade=async capital=>{const base=(await store.load()).settings;const r=await S().createDaytradeLedger(drive,ids,{capital,baseSettings:base});books.ids=r.ids;location.hash='#/overview';LS.setItem('ledger.book','daytrade');location.reload();};
- start(books.main.backend,store);
- if(duplicates.length)setTimeout(()=>alert('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。'),50);}
+ books.extras=extras||[];
+ // 同一個資料夾裡真的重複的帳本／設定檔：用提醒區顯示（不再跳視窗擋住同步）；舊版留下的重複 app-settings／收件匣只做一次性的說明
+ if(duplicates.length){bootNotes.push('Drive 上有重複的拾股檔案（'+duplicates.join('、')+'），目前使用最新修改的那一份。');bootWarn=true;}
+ {const old=books.extras.filter(x=>x.key==='app'||x.key===S().DT.app||x.key==='inbox-owen'||x.key===S().DT[S().INBOX]),sig=old.map(x=>x.id).sort().join(',');
+  if(old.length&&!demoImport&&LS.getItem('ledger.extrasNoted')!==sig){bootNotes.push('Drive「拾股」資料夾裡有 '+old.length+' 個舊版留下的重複小檔（設定檔或空收件匣），已自動選用正確的那一份，不影響使用；確認同步正常後可以到 Drive 手動丟垃圾桶（網站不會刪除任何檔案）。');try{LS.setItem('ledger.extrasNoted',sig);}catch{}}}
+ start(books.main.backend,store);}
 // 載入 Google Picker（apis.google.com/js/api.js）
 function loadPickerApi(){if(g.google?.picker)return Promise.resolve();return new Promise((res,rej)=>{const go=()=>g.gapi.load('picker',{callback:res,onerror:()=>rej(new Error('無法載入 Google 選檔元件'))});if(g.gapi)return go();const s=document.createElement('script');s.src='https://apis.google.com/js/api.js';s.async=true;s.onload=go;s.onerror=()=>rej(new Error('無法載入 Google 選檔元件，請確認網路'));document.head.append(s);});}
 // 示範模式的「假選檔視窗」：列出假 Drive 裡「拾股交接」資料夾的檔案（假資料），選完走與真的 Picker 相同的讀取流程
@@ -172,7 +225,7 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  ${Object.entries(S().REFRESH_MODES).map(([k,t])=>`<label><input type="radio" name="freq" value="${k}" ${k===refreshMode(snap)?'checked':''}> ${esc(t)}</label>`).join('')}
  <p class="muted">盤中價是證交所的延遲報價快照（每 30 分鐘一份，GitHub 排程可能再晚 5–30 分鐘）；13:30 那一份等收盤集合競價（約 13:31）後才抓。主畫面的「立即更新」${relayOn()?'會請伺服器馬上抓一次（盤中＝最新報價，收盤後＝今天收盤價；每 2 分鐘最多一次，約 1–3 分鐘完成）':'目前只能讀到最新已發布的那一份（直接抓價的代理尚未設定）'}。</p><p role="status" class="form-status" id="freq-status"></p></form>
  <h2>收盤價</h2><p>${esc(status.source)}：${esc(status.date||'尚無資料')}${status.prevDate?'（前一交易日 '+esc(status.prevDate)+'）':''}，共 ${status.count} 檔。</p>${status.intraday?`<p>盤中快照：${esc(status.intraday.date)} ${esc(status.intraday.time||'')}${status.intraday.final?'（收盤）':''}，共 ${status.intraday.count} 檔。</p>`:'<p class="muted">盤中快照：尚無資料。</p>'}
- <h2 id="owen">Owen 收件匣${g.LedgerSession?.book==='daytrade'?'（當沖帳本）':'（波段／長期帳本）'}</h2>${g.LedgerSession?.book==='daytrade'?'<p class="muted">當沖帳本的收件匣是 Owen 另外建立的「拾股交接／owen-daytrade-inbox.jsonl」，每一行要有 <code>"ledger":"daytrade"</code>。沒有這個標記的行不會合併。</p>':'<p class="muted">這裡連結的是波段／長期帳本的收件匣（owen-inbox.jsonl）。當沖的收件匣請先切換到「當沖」帳本再連結。</p>'}
+ <h2 id="owen">Owen 收件匣${g.LedgerSession?.book==='daytrade'?'（當沖帳本）':'（波段／長期帳本）'}</h2><p class="muted">選檔後網站會讀收件匣內容，自動判斷是波段／長期還是當沖的，連到對的帳本（目前顯示的是<b>${esc(BOOK_LABEL[g.LedgerSession?.book||'main'])}</b>帳本）。當沖的每一行要有 <code>"ledger":"daytrade"</code>。連錯帳本時，紀錄不會合併，也不算壞行。</p>
  <div class="card"><p class="muted">Owen 用他自己的 Google Drive 工具建立一個純文字收件匣（例如「拾股交接／owen-inbox.jsonl」），每次整檔重寫：保留舊的每一行、新紀錄加在最後。你在這裡選一次那個檔案，之後網站每次開啟都會讀它，依 id 合併進帳本（同 id 相同略過、內容不同列為衝突不合併、import_key 重複略過、壞行列出行號）。網站只讀這個檔案，不會修改或刪除。</p>
  <div id="linked-list">${linkedHtml(await backend.linkedConf(),backend.linkedStatus)}</div>
  <div class="actions"><button type="button" class="primary" id="link-owen">連結 Owen 收件匣（從 Google Drive 選檔案）</button></div><p role="status" class="form-status" id="link-status"></p></div>
@@ -194,7 +247,7 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  async function importFiles(files){const msgs=[];let reload=false;
   for(const f of files){let text;try{text=S().decodeExact(f.bytes).text;}catch(e){msgs.push(`${esc(f.name)}：${esc(e.message)}`);continue;}
    const kind=S().classifyImportFile(f.name,text);
-   if(kind==='journal'){const r=await backend.mergeText(text,f.name);reload||=r.merged.length>0;msgs.push(`<b>${esc(f.name)}</b>：共 ${r.total} 行；新增 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?`、import_key 重複略過 ${r.duplicateImport.length} 筆`:''}${r.conflicts.length?`、<span class="fail">衝突 ${r.conflicts.length} 筆（未合併）</span>`:''}${r.invalid.length?`、<span class="fail">壞行 ${r.invalid.length}</span>`:''}。${r.merged.length?'':'帳本沒有變動。'}`+mergeReport(r).replace(/^<p>.*?<\/p>/,''));}
+   if(kind==='journal'){const r=await backend.mergeText(text,f.name);reload||=r.merged.length>0;msgs.push(`<b>${esc(f.name)}</b>：共 ${r.total} 行；新增 ${r.merged.length} 筆、已在帳本 ${r.already} 筆${r.duplicateImport.length?`、import_key 重複略過 ${r.duplicateImport.length} 筆`:''}${r.conflicts.length?`、<span class="fail">衝突 ${r.conflicts.length} 筆（未合併）</span>`:''}${r.wrongLedger?.length?`、${r.wrongLedger.length} 筆是${BOOK_LABEL[r.wrongLedger[0].belongs]||''}帳本紀錄，已略過`:''}${r.invalid.length?`、<span class="fail">壞行 ${r.invalid.length}</span>`:''}。${r.merged.length?'':'帳本沒有變動。'}`+mergeReport(r).replace(/^<p>.*?<\/p>/,''));}
    else if(kind==='settings'){if(!confirm(`用「${f.name}」更新帳戶費率設定？舊的 settings.json 會先備份到「拾股備份」。`)){msgs.push(`${esc(f.name)}：已取消`);continue;}
     try{const r=await backend.saveSettings(text);reload=true;msgs.push(`<b>${esc(f.name)}</b>：帳戶費率設定已${r.created?'匯入':'更新（舊的已備份）'}。`);}catch(e){msgs.push(`${esc(f.name)}：${esc(e.message)}`);}}
    else if(kind==='app'){let j;try{j=JSON.parse(text);}catch{msgs.push(`${esc(f.name)}：不是有效的 JSON`);continue;}const add=[...g.LedgerCore.exclude.parseExcluded(j).values()];const m=new Map(list.map(x=>[x.symbol,x]));let n=0;for(const x of add)if(!m.has(x.symbol)){m.set(x.symbol,x);n++;}
@@ -208,20 +261,29 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  const dl=async(kind,name,type)=>{const text=await backend.exportFile(kind),a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);};
  root.querySelector('#dl-jsonl').onclick=()=>dl('jsonl','journal.jsonl','application/x-ndjson');root.querySelector('#dl-csv').onclick=()=>dl('csv','journal.csv','text/csv');
  const ms=root.querySelector('#merge-status'),show=r=>{root.querySelector('#merge-report').innerHTML=mergeReport(r);};
- root.querySelector('#merge-now').onclick=async()=>{ms.textContent='檢查中…';try{const r=await backend.mergeInbox();ms.textContent=r?'完成':'沒有收件匣';if(r){show(r);if(r.merged.length)await g.ledgerReload();}}catch(e){ms.textContent=e.message;}};
+ root.querySelector('#merge-now').onclick=async()=>{ms.textContent='檢查中…';try{await runSync('manual');const r=backend.lastMerge;ms.textContent=r?'完成':'沒有收件匣';if(r)show(r);root.querySelector('#linked-list').innerHTML=linkedHtml(await backend.linkedConf(),backend.linkedStatus);}catch(e){ms.textContent=e.message;}};
  root.querySelector('#delta-file').onchange=async e=>{const f=e.target.files[0];if(!f)return;ms.textContent='合併中…';try{const {text}=S().decodeExact(new Uint8Array(await f.arrayBuffer()));const r=await backend.mergeText(text,f.name);show(r);ms.textContent='完成';if(r.merged.length)await g.ledgerReload();}catch(err){ms.textContent=err.message;}};
  const ls=root.querySelector('#link-status'),drvFor=async()=>isDemo?await demoPickDrive():g.__ledgerDrive;
  async function linkPicked(docs,replace){const d=docs.find(x=>/\.(jsonl|ndjson|txt)$/i.test(x.name||''))||docs[0];if(!d)return;
-  {const isDay=g.LedgerSession?.book==='daytrade',dayName=/daytrade|當沖/i.test(d.name||'');
-   if(isDay&&!dayName&&!confirm(`「${d.name}」看起來不是當沖收件匣（檔名沒有 daytrade）。仍要連結到當沖帳本嗎？`))return;
-   if(!isDay&&dayName&&!confirm(`「${d.name}」看起來是當沖收件匣。目前是波段／長期帳本，仍要連結嗎？（當沖紀錄即使連結也不會合併進波段帳本）`))return;}
-  if(isDemo){const drv=await demoPickDrive();store.addLinked(d.id,d.name,await drv.download(d.id));}
-  if(replace&&replace!==d.id)await backend.unlinkInbox(replace);
-  await backend.linkInbox(d.id,d.name);ls.textContent='已連結，讀取中…';const res=(await backend.mergeLinked()).find(x=>x.id===d.id);
-  ls.textContent=res?.ok?`已連結「${d.name}」：${fmtMerge(res.report)}。`:`已連結，但讀取失敗：${res?.error||''}`;await g.ledgerReload();}
+  const cur=g.LedgerSession?.book||'main',drv=await drvFor();
+  ls.textContent='讀取收件匣內容，判斷屬於哪個帳本…';
+  // 先讀內容再決定連到哪個帳本：每一行有效紀錄都有 "ledger":"daytrade" → 當沖；都沒有 → 波段／長期（檔名有 daytrade／當沖也算當沖，內容是空的時候用）
+  let text;if(isDemo){text=await drv.download(d.id);for(const k of ['main','daytrade'])books[k]?.store.addLinked?.(d.id,d.name,text);}else text=(await (books.main?.store||store).loadLinked(d.id)).text;
+  const det=S().detectInboxLedger(text);let target=det.ledger==='daytrade'||det.ledger==='main'?det.ledger:(det.ledger==='unknown'&&/daytrade|當沖/i.test(d.name||'')?'daytrade':cur),why;
+  why=det.ledger==='daytrade'?'每一行都有 "ledger":"daytrade"':det.ledger==='main'?'沒有任何一行標示 ledger:"daytrade"':det.ledger==='mixed'?'內容同時有兩個帳本的紀錄，只會合併屬於這個帳本的':'檔案還沒有紀錄，依目前帳本／檔名決定';
+  if(!books[target]){ls.textContent=`「${d.name}」是當沖收件匣（${why}），但還沒建立當沖帳本；請先到上面「當沖獨立帳本」建立，再連結一次。`;return;}
+  const tb=books[target].backend,ob=books[OTHER[target]]?.backend;
+  if(replace&&replace!==d.id)await (books[cur].backend).unlinkInbox(replace);
+  if(ob&&(await ob.linkedConf()).ids.includes(d.id))await ob.unlinkInbox(d.id); // 之前連到另一個帳本的話，改掉
+  await tb.linkInbox(d.id,d.name);ls.textContent='已連結，讀取中…';const res=(await tb.mergeLinked()).find(x=>x.id===d.id);
+  const where='已連結「'+esc(d.name)+'」到<b>'+bookName(target)+'</b>（'+why+'）';
+  const msg=res?.ok?`${where}：${esc(fmtMerge(res.report,target))}。${target!==cur?`　你目前在${bookName(cur)}，切換到${bookName(target)}就會看到。`:''}`:`${where}，但讀取失敗：${esc(res?.error||'')}`;
+  ls.innerHTML=msg;if(target===cur){await g.ledgerReload();for(let i=0;i<30;i++){const ls2=document.querySelector('#link-status');if(ls2&&ls2!==ls){ls2.innerHTML=msg;break;}await new Promise(r=>setTimeout(r,100));}} // 重新整理畫面後訊息要留著（等新畫面長出來再放回去）
+  runSync('manual',{quiet:true});}
  root.querySelector('#link-owen').onclick=async e=>{const b=e.target;b.disabled=true;ls.textContent='';try{const docs=await pickFromDrive(await drvFor(),isDemo,{title:'選擇 Owen 的收件匣（.jsonl 純文字）'});if(docs.length)await linkPicked(docs);}catch(err){ls.textContent=err.message;}finally{b.disabled=false;}};
  root.querySelector('#linked-list').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const id=b.dataset.id;b.disabled=true;
   try{if(b.dataset.act==='unlink'){if(!confirm('解除連結這個 Owen 收件匣？已合併進帳本的紀錄不受影響；檔案本身不會被刪除。'))return;await backend.unlinkInbox(id);await g.ledgerReload();}
+   else if(b.dataset.act==='move'){const to=OTHER[g.LedgerSession?.book||'main'],nm=backend.linkedStatus.find(x=>x.id===id)?.name||id;await books[to].backend.linkInbox(id,nm);await backend.unlinkInbox(id);ls.textContent='已把「'+nm+'」移到'+bookName(to)+'；切換到'+bookName(to)+'就會同步。';await runSync('manual',{quiet:true});await g.ledgerReload();}
    else if(b.dataset.act==='relink'){const docs=await pickFromDrive(await drvFor(),isDemo,{fileIds:[id],title:'請重新選一次 Owen 收件匣'});if(docs.length)await linkPicked(docs,id);}
    else if(b.dataset.act==='read'){const res=(await backend.mergeLinked()).find(x=>x.id===id);ls.textContent=res?.ok?`「${res.name}」：${fmtMerge(res.report)}。`:`讀取失敗：${res?.error||''}`;if(res?.report?.merged.length)await g.ledgerReload();else root.querySelector('#linked-list').innerHTML=linkedHtml(await backend.linkedConf(),backend.linkedStatus);}}
   catch(err){ls.textContent=err.message;}finally{b.disabled=false;}};
@@ -232,18 +294,20 @@ async function decorateMore(root){const sess=g.LedgerSession;if(!sess)return;con
  const so=root.querySelector('#signout');if(so)so.onclick=()=>{try{if(token)g.google?.accounts?.oauth2?.revoke(token,()=>{});}catch{}token=null;location.reload();};}
 const linkedHtml=(conf,status)=>{if(!conf.ids.length)return '<p>尚未連結 Owen 自己建立的收件匣。</p>';
  return conf.ids.map(id=>{const m=conf.meta[id]||{},st=status.find(x=>x.id===id),name=st?.name||m.name||id;
-  const state=!st?'<span class="muted">這次開啟尚未讀取</span>':st.ok?`上次合併 ${esc(fmtTpe(st.at))}：新增 ${st.report.merged.length} 筆、已在帳本 ${st.report.already} 筆${st.report.duplicateImport.length?`、import_key 重複略過 ${st.report.duplicateImport.length} 筆`:''}${st.report.conflicts.length?`、<span class="fail">衝突 ${st.report.conflicts.length} 筆（未合併）</span>`:''}${st.report.invalid.length?`、<span class="fail">壞行 ${st.report.invalid.length}</span>`:''}`:`<span class="fail">${st.relink?'讀不到這個檔案（權限過期或檔案被移除）：請重新選一次 Owen 收件匣':'讀取失敗：'+esc(st.error)}</span>`;
+  const state=!st?'<span class="muted">這次開啟尚未讀取</span>':st.ok?`<span class="${st.report.conflicts.length||st.report.invalid.length?'fail':''}">上次合併 ${esc(fmtTpe(st.at))}：${esc(fmtMerge(st.report))}</span>`:`<span class="fail">${st.relink?'讀不到這個檔案（權限過期或檔案被移除）：請重新選一次 Owen 收件匣':'讀取失敗：'+esc(st.error)}</span>`;
   const detail=st?.ok?mergeReport(st.report).replace(/^<p>.*?<\/p>/,''):'';
-  return `<div class="linked-row"><p><b>📄 ${esc(name)}</b> <span class="muted">已連結 ${esc(fmtTpe(m.linked_at))}</span><br>${state}</p>${detail}<div class="actions">${st&&!st.ok&&st.relink?`<button type="button" class="primary" data-act="relink" data-id="${esc(id)}">請重新選一次 Owen 收件匣</button>`:`<button type="button" data-act="read" data-id="${esc(id)}">立即讀取</button>`}<button type="button" data-act="unlink" data-id="${esc(id)}">解除連結</button></div></div>`;}).join('');};
-const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`)].map(t=>`<div class="warning">${t}</div>`).join('')}`;
+  const curBook=g.LedgerSession?.book||'main',wrongAll=st?.ok&&st.report.total>0&&st.report.wrongLedger.length===st.report.total&&books?.[OTHER[curBook]];
+  const moveBtn=wrongAll?`<button type="button" class="primary" data-act="move" data-id="${esc(id)}">移到${esc(bookName(OTHER[curBook]))}</button>`:'';
+  return `<div class="linked-row"><p><b>📄 ${esc(name)}</b> <span class="muted">已連結 ${esc(fmtTpe(m.linked_at))}</span><br>${state}</p>${detail}<div class="actions">${st&&!st.ok&&st.relink?`<button type="button" class="primary" data-act="relink" data-id="${esc(id)}">請重新選一次 Owen 收件匣</button>`:`<button type="button" data-act="read" data-id="${esc(id)}">立即讀取</button>`}${moveBtn}<button type="button" data-act="unlink" data-id="${esc(id)}">解除連結</button></div></div>`;}).join('');};
+const mergeReport=r=>!r?'<p class="muted">這次開啟尚未檢查。</p>':`<p>${esc(r.source||'')}（${esc(new Date(r.at).toLocaleString('zh-TW',{hour12:false}))}）：${esc(fmtMerge(r))}。</p>${[...r.conflicts.map(x=>`第 ${x.line} 行 ${esc(x.id)}：${esc(x.reason)}`),...r.invalid.map(x=>`第 ${x.line} 行${x.id?' '+esc(x.id):''}：${esc(x.reason)}`),...r.duplicateImport.map(x=>`第 ${x.line} 行 ${esc(x.id)}：import_key 已在帳本，略過`),...(r.wrongLedger?.length?[`${r.wrongLedger.length} 筆是${BOOK_LABEL[r.wrongLedger[0].belongs]||''}帳本紀錄，已略過（不算壞行）`]:[])].map(t=>`<div class="warning">${t}</div>`).join('')}`;
 const exRow=x=>`<div class="ex-row grid"><label>代號<input name="symbol" value="${esc(x.symbol||'')}" autocomplete="off"></label><label>名稱<input name="name" value="${esc(x.name||'')}"></label><label>原因<input name="reason" value="${esc(x.reason||'')}"></label><button type="button" data-ex-del>移除</button></div>`;
 g.LedgerHooks={afterRender(page,root){if(page==='more')decorateMore(root).catch(e=>{root.innerHTML=`<section data-page="more"><div class="warning">${esc(e.message)}</div></section>`;});if(page==='holdings'||page==='overview')priceBar(root).catch(()=>{});}};
 // ---------- 帳本切換列（IVY-6）----------
 function mountSwitcher(){if(!books||document.querySelector('.book-switch'))return;const hdr=document.querySelector('header');if(!hdr)return;
  const bar=document.createElement('div');bar.className='book-switch';bar.setAttribute('role','tablist');bar.setAttribute('aria-label','帳本');
- bar.innerHTML=`<span class="bs-label">帳本</span><button type="button" role="tab" data-book="main">波段／長期</button><button type="button" role="tab" data-book="daytrade">當沖</button>`;
+ bar.innerHTML=`<span class="bs-label">帳本</span><button type="button" role="tab" data-book="main">波段／長期</button><button type="button" role="tab" data-book="daytrade">當沖</button><span class="sync-box" data-state=""><a class="sync-text" href="#/more?focus=owen">尚未同步</a><button type="button" class="sync-btn">同步 Owen 紀錄</button></span>`;
  hdr.after(bar);
- bar.onclick=e=>{const b=e.target.closest('button[data-book]');if(!b)return;const k=b.dataset.book;if(k===g.LedgerSession?.book)return;
+ bar.onclick=e=>{if(e.target.closest('.sync-btn')){runSync('manual');return;}const b=e.target.closest('button[data-book]');if(!b)return;const k=b.dataset.book;if(k===g.LedgerSession?.book)return;
   if(bookParam){const u=new URL(location.href);u.searchParams.delete('book');history.replaceState(null,'',u.pathname+u.search+location.hash);}
   if(k==='daytrade'&&!books.daytrade){LS.setItem('ledger.book','daytrade-setup');location.hash='#/more?focus=daytrade';showDaytradeSetup();return;}
   LS.setItem('ledger.book',k);try{sessionStorage.setItem('account','all');}catch{}
