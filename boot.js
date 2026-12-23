@@ -27,6 +27,12 @@ const screen=(page,html)=>{document.body.removeAttribute('data-ready');document.
 const fetchJSON=async url=>{const r=await fetch(url,{cache:'no-cache'});if(!r.ok)throw new Error('讀取失敗：'+url);return r.json();};
 const fetchText=async url=>{const r=await fetch(url,{cache:'no-cache'});if(!r.ok)throw new Error('讀取失敗：'+url);return r.text();};
 async function defaults(){const [settings,schema,template,vocab]=await Promise.all(['settings','schema','template','vocab'].map(n=>fetchJSON(`./defaults/${n}.json`)));return {settings,schema,template,vocab};}
+// IVY-10：寫入後的背景檢查結果（自動合併／衝突警告）→ 提示使用者，並重新讀取帳本更新畫面
+let writesWatched=false;
+function watchWrites(){if(writesWatched||!books)return;writesWatched=true;
+ for(const k of ['main','daytrade']){const b=books[k];if(!b?.store?.onWriteEvent)continue;
+  b.store.onWriteEvent(async ev=>{try{b.backend.invalidate();if(b.backend===g.LedgerSession?.backend)await g.ledgerReload?.();
+    if(ev.type==='recovered'||b.backend===g.LedgerSession?.backend)toast(ev.message,ev.type==='recovered'?'':'bad');}catch{}});}}
 function start(backend,store){document.body.classList.remove('gate');
  // 選擇要顯示的帳本：上次選的（這台裝置記住）或網址 ?book=
  const want=currentBook();const useDay=want==='daytrade'&&books?.daytrade;
@@ -37,7 +43,7 @@ function start(backend,store){document.body.classList.remove('gate');
  if(useDay){try{sessionStorage.setItem('account','all');}catch{}}mountSwitcher();applyBookChrome();
  if(useDay)document.querySelector('.demo-banner.daytrade-banner')?.remove();
  if(store.kind==='demo'&&!document.querySelector('.demo-banner'))document.querySelector('header').insertAdjacentHTML('afterend','<div class="demo-banner">示範模式：全部是假資料，寫入只留在這個分頁，重新整理就還原。</div>');
- if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();initSync();initVersionCheck();startPriceTimer();}
+ if(!location.hash||location.hash==='#/')location.hash='#/holdings';g.ledgerReload();initSync();watchWrites();initVersionCheck();startPriceTimer();}
 // ---------- 同步 Owen 紀錄（IVY-8）----------
 // 一個函式 runSync 服務所有觸發：開啟／登入、切換帳本（會重新載入）、回到分頁、每 5 分鐘、手動按鈕。
 const OTHER={main:'daytrade',daytrade:'main'};

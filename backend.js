@@ -96,11 +96,14 @@ const SHORT=(m,n=160)=>String(m??'').replace(/\s+/g,' ').slice(0,n);
 // ---------- 後端 ----------
 function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
  let cache=null;
- async function snapshot(){if(cache)return cache;const d=await store.load();const core=C();
+ // IVY-10：寫入後用記憶體裡已知的帳本內容重建，不再重抓 Drive；store.cached() 沒有可用內容時才重新讀取
+ function adopt(){const c=store.cached?.();if(!c){cache=null;return;}cache=null;pendingAdopt=c;}
+ let pendingAdopt=null;
+ async function snapshot(){if(cache)return cache;const d=pendingAdopt||await store.load();pendingAdopt=null;const core=C();
   const VFS=core.config.VFS;VFS[FILES.settings]=d.settings;VFS[FILES.schema]=d.schema;VFS[FILES.template]=d.template;if(d.vocab)VFS[FILES.vocab]=d.vocab;else delete VFS[FILES.vocab];
   const loaded=core.journal.parse(d.journalText),r=core.journal.resolve(loaded.entries),ex=core.exclude.parseExcluded(d.appSettings||{});
   cache={d,loaded,r,entries:r.effective,ex,counted:core.exclude.withoutExcluded(r.effective,ex),countedRaw:core.exclude.withoutExcluded(loaded.entries,ex)};return cache;}
- const invalidate=()=>{cache=null;};
+ const invalidate=()=>{cache=null;pendingAdopt=null;};
  function nameMap(entries){const m={};for(const e of [...entries].sort((a,b)=>String(a.datetime).localeCompare(String(b.datetime))))if(e.symbol&&typeof e.name==='string'&&e.name.trim())m[e.symbol]=e.name.trim();return m;}
  function marketMap(entries){const m={};for(const e of [...entries].sort((a,b)=>String(a.datetime).localeCompare(String(b.datetime))))if(e.symbol&&e.market)m[e.symbol]=e.market;return m;}
  async function priceMap(s){const core=C(),open=new Set(core.ledger.compute(s.counted,s.d.settings,{}).positions.filter(x=>x.Q>0).map(x=>x.symbol)),p={};
@@ -113,7 +116,7 @@ function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
    for(const input of inputs){if(input.import_key!=null&&!input.corrects&&keys.has(input.import_key)){skipped.push(input);continue;}
     const e=core.schema.prepare(input,conf,[...existing,...entries],input.corrects||input.review_of?'amend':'new');core.schema.business(e,[...existing,...entries],schema);entries.push(e);if(e.import_key!=null)keys.add(e.import_key);}
    return {lines:entries.map(e=>JSON.stringify(e)+'\n').join(''),result:{entries,skipped}};});
-  invalidate();return result;}
+  adopt();return result;}
  async function api(path,data){
   const url=new URL(path,'http://local'),p=decodeURIComponent(url.pathname),method=data===undefined?'GET':'POST',core=C();
   const s=await snapshot(),{loaded,r,entries,ex,counted,countedRaw}=s,settings=s.d.settings;
@@ -143,7 +146,7 @@ function createBackend({store,prices,now=()=>new Date(),ledgerCheck=null}){
   // 空的收件匣：不用再下載一次帳本
   if(!String(inboxText||'').trim()){plan=planInboxMerge('',inboxText);plan.ledgerLines=snap0.loaded.entries.length;const {lines:l0,...rep0}=plan;lastMerge={...rep0,source,at:new Date().toISOString()};return lastMerge;}
   await store.append(base=>{plan=planInboxMerge(base,inboxText,{schema,validateEntry:core.schema.validateEntry,ledgerCheck});plan.ledgerLines=String(base||'').split('\n').filter(l=>l.trim()).length+plan.merged.length;return {lines:plan.lines,result:plan};});
-  if(plan.merged.length)invalidate(); // 沒有新紀錄就不用重讀帳本
+  if(plan.merged.length)adopt(); // 沒有新紀錄就不用重讀帳本
   const {lines,...report}=plan;lastMerge={...report,source,at:new Date().toISOString()};return lastMerge;}
  async function mergeInbox(){if(!store.loadInbox)return null;const inbox=await store.loadInbox();if(inbox==null)return null;return mergeText(inbox.text,inbox.name);}
  async function exportFile(kind){const s=await snapshot();return kind==='csv'?C().csv.stringify(s.entries):s.d.journalText;}

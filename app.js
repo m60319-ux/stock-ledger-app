@@ -123,8 +123,8 @@ function openEdit(id){
  form.querySelector('[data-cancel]').onclick=()=>form.remove();
  form.querySelector('[data-void-start]').onclick=()=>{box.hidden=false;box.querySelector('textarea').focus();};
  form.querySelector('[data-void-cancel]').onclick=()=>{box.hidden=true;};
- form.querySelector('[data-void-confirm]').onclick=async()=>{const reason=box.querySelector('textarea').value.trim();if(!reason){status.textContent='請填寫作廢原因';return;}busy(true);try{await api(`/api/entries/${enc(id)}/void`,{reason});await done('已作廢（原紀錄保留在更正歷史）');}catch(err){status.textContent=err.message;busy(false);}};
- form.onsubmit=async event=>{event.preventDefault();let payload;try{payload=editPayload(e,form);}catch(err){status.textContent=err.message;return;}if(!Object.keys(payload).length){status.textContent='沒有變更';return;}busy(true);status.textContent='儲存中…';try{await api(`/api/entries/${enc(id)}/amend`,payload);await done('已儲存更正');}catch(err){status.textContent=err.message;busy(false);}};
+ form.querySelector('[data-void-confirm]').onclick=async()=>{const reason=box.querySelector('textarea').value.trim();if(!reason){status.textContent='請填寫作廢原因';return;}busy(true);markBusy(form.querySelector('[data-void-confirm]'),true,'刪除中…');try{await api(`/api/entries/${enc(id)}/void`,{reason});await done('已作廢（原紀錄保留在更正歷史）');}catch(err){status.textContent=err.message;busy(false);markBusy(form.querySelector('[data-void-confirm]'),false);markBusy(form.querySelector('button[type=submit]'),false);}};
+ form.onsubmit=async event=>{event.preventDefault();let payload;try{payload=editPayload(e,form);}catch(err){status.textContent=err.message;return;}if(!Object.keys(payload).length){status.textContent='沒有變更';return;}busy(true);markBusy(form.querySelector('button[type=submit]'),true,'儲存中…');status.textContent='儲存中…';try{await api(`/api/entries/${enc(id)}/amend`,payload);await done('已儲存更正');}catch(err){status.textContent=err.message;busy(false);markBusy(form.querySelector('[data-void-confirm]'),false);markBusy(form.querySelector('button[type=submit]'),false);}};
 }
 // ---------- 手機 App 風格：帳戶總覽／庫存／實現／股利（Kay 2026-11-30） ----------
 // 台灣慣例：賺錢紅、虧損綠（.up／.down）。所有數字都來自 /api/ledger 與 journal；沒有資料來源的欄位顯示「—」並註明原因。
@@ -387,15 +387,15 @@ function lotEdit(id, ctx) {
   form.querySelector('[data-cancel]').onclick = closeSheet;
   form.querySelector('[data-void-start]').onclick = () => { box.hidden = false; box.querySelector('textarea').focus(); };
   form.querySelector('[data-void-cancel]').onclick = () => { box.hidden = true; };
-  form.querySelector('[data-void-confirm]').onclick = async () => { const reason = box.querySelector('textarea').value.trim(); if (!reason) { status.textContent = '請填寫作廢原因'; return; } busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已作廢（原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
-  form.onsubmit = async event => { event.preventDefault(); let payload; try { payload = editPayload(e, form); } catch (err) { status.textContent = err.message; return; } if (!Object.keys(payload).length) { status.textContent = '沒有變更'; return; } busy(true); status.textContent = '儲存中…'; try { await api('/api/entries/' + enc(id) + '/amend', payload); await lotDone('已儲存更正', ctx, false); } catch (err) { status.textContent = err.message; busy(false); } };
+  form.querySelector('[data-void-confirm]').onclick = async () => { const reason = box.querySelector('textarea').value.trim(); if (!reason) { status.textContent = '請填寫作廢原因'; return; } busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已作廢（原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); markBusy(o.querySelector('[data-void-confirm]'), false); } };
+  form.onsubmit = async event => { event.preventDefault(); let payload; try { payload = editPayload(e, form); } catch (err) { status.textContent = err.message; return; } if (!Object.keys(payload).length) { status.textContent = '沒有變更'; return; } busy(true); markBusy(form.querySelector('button[type=submit]'), true, '儲存中…'); status.textContent = '儲存中…'; try { await api('/api/entries/' + enc(id) + '/amend', payload); await lotDone('已儲存更正', ctx, false); } catch (err) { status.textContent = err.message; busy(false); markBusy(form.querySelector('button[type=submit]'), false); } };
 }
 function lotVoid(id, ctx) {
   const e = state.entries.find(x => x.id === id); if (!e) { toast('找不到這筆紀錄，請重新整理'); return; }
   const o = openSheet({title: '刪除這筆交易？', ok: false, body: '<div class="inline-edit lot-void"><p class="lot-void-sum"><b>' + escape(lotLabel(e)) + '</b></p><p class="warning">刪除後這筆不再計入帳務（庫存、成本、損益都會重算）。系統是「作廢」而不是真的抹掉：原紀錄與更正歷史都會保留。確定要刪除嗎？</p><label>原因（選填）<textarea name="void_reason" rows="2" placeholder="例如：重複登錄"></textarea></label><p role="status" class="form-status"></p><div class="actions edit-buttons"><button type="button" class="danger" data-void-confirm>確認刪除</button><button type="button" data-void-cancel>取消</button></div></div>'});
   const status = o.querySelector('.form-status'), ta = o.querySelector('textarea'), busy = on => o.querySelectorAll('button').forEach(b => b.disabled = on);
   o.querySelector('[data-void-cancel]').onclick = closeSheet;
-  o.querySelector('[data-void-confirm]').onclick = async () => { const reason = ta.value.trim() || '從庫存明細刪除'; busy(true); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已刪除（作廢；原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); } };
+  o.querySelector('[data-void-confirm]').onclick = async () => { const reason = ta.value.trim() || '從庫存明細刪除'; busy(true); const vb = o.querySelector('[data-void-confirm]'); markBusy(vb, true, '刪除中…'); try { await api('/api/entries/' + enc(id) + '/void', {reason}); await lotDone('已刪除（作廢；原紀錄保留在更正歷史）', ctx, true); } catch (err) { status.textContent = err.message; busy(false); markBusy(o.querySelector('[data-void-confirm]'), false); } };
 }
 // 分享：只分享自己選的摘要文字（手機叫出系統分享選單；不支援就複製到剪貼簿）
 async function shareStock(name, p, q) {
@@ -433,6 +433,8 @@ async function stockDetail(account, symbol) {
 }
 // ---------- 底部彈出視窗（新增交易、選紀錄）----------
 function closeSheet() { const o = document.querySelector('.sheet-overlay'); if (!o) return; o.classList.remove('open'); document.body.classList.remove('sheet-open'); setTimeout(() => o.remove(), 200); }
+// IVY-10：儲存／刪除進行中的即時回饋：停用按鈕並顯示「儲存中…」「刪除中…」與小轉圈，避免重複送出
+function markBusy(btn, on, label) { if (!btn) return; const host = btn.closest('.sheet') || btn.closest('form') || btn.parentElement; let tag = host && host.querySelector(':scope > .busy-tag'); if (on) { btn.disabled = true; btn.classList.add('is-busy'); btn.setAttribute('aria-busy', 'true'); document.querySelectorAll('.toast').forEach(t => t.classList.remove('show')); if (host && !tag) { tag = document.createElement('span'); tag.className = 'busy-tag'; tag.setAttribute('role', 'status'); host.append(tag); } if (tag) tag.innerHTML = '<span class="spin" aria-hidden="true"></span>' + escape(label); if (!btn.querySelector('svg') && !btn.dataset.busyText) { btn.dataset.busyText = btn.textContent; btn.textContent = label; } } else { btn.disabled = false; btn.classList.remove('is-busy'); btn.removeAttribute('aria-busy'); tag?.remove(); if (btn.dataset.busyText) { btn.textContent = btn.dataset.busyText; delete btn.dataset.busyText; } } }
 function openSheet({title, body, ok = true, onOk}) {
   closeSheet(); document.querySelector('.sheet-overlay')?.remove(); document.querySelector('.toast')?.classList.remove('show');
   const o = document.createElement('div'); o.className = 'sheet-overlay';
@@ -532,9 +534,9 @@ function openTradeSheet(pre = {}) {
     const commission = fee ?? preview.commission, tax = d.side === '賣' ? preview.tax : 0, gross = Math.floor(preview.gross);
     const v = {...d.v, commission, tax, other_fees: null, net_amount: d.side === '賣' ? gross - commission - tax : -(gross + commission), commission_estimated: !feeManual, tax_estimated: true};
     if (!feeManual && preview.fee_rebate != null) v.fee_rebate = preview.fee_rebate; else if (feeManual) v.fee_rebate = null;
-    saving = true; const ok = o.querySelector('[data-ok]'); ok.disabled = true;
+    saving = true; const ok = o.querySelector('[data-ok]'); markBusy(ok, true, '儲存中…');
     try { await api('/api/entries', v); closeSheet(); toast(`已新增：${d.side === '賣' ? '賣出' : '買進'} ${v.name || v.symbol} ${int(d.shares)} 股`); await load(); }
-    catch (e) { err.textContent = e.message; ok.disabled = false; saving = false; }
+    catch (e) { err.textContent = e.message; markBusy(ok, false); saving = false; }
   }
   // 修改：只送出有變動的欄位，追加 corrects 更正紀錄（原紀錄保留）；價量日期帳戶買賣改了但手續費沒改 → 清空費稅讓系統重算。
   async function saveEdit() {
@@ -563,9 +565,9 @@ function openTradeSheet(pre = {}) {
       Object.assign(out, {gross_amount: gross, commission, tax, net_amount: d.side === '賣' ? gross - commission - tax : -(gross + commission), fee_rebate: null, commission_estimated: false, tax_estimated: true});
     } else if (['price', 'quantity', 'action', 'account', 'datetime'].some(k => k in out)) Object.assign(out, {gross_amount: null, commission: null, tax: null, net_amount: null, fee_rebate: null});
     if (!Object.keys(out).length) { closeSheet(); toast('沒有變更'); return; }
-    saving = true; const ok = o.querySelector('[data-ok]'); ok.disabled = true;
+    saving = true; const ok = o.querySelector('[data-ok]'); markBusy(ok, true, '儲存中…');
     try { await api('/api/entries/' + enc(ed.id) + '/amend', out); closeSheet(); toast('已儲存更正'); await load(); }
-    catch (e) { err.textContent = e.message; ok.disabled = false; saving = false; }
+    catch (e) { err.textContent = e.message; markBusy(ok, false); saving = false; }
   }
   if (pre.symbol) recalc();
   if (!ed) setTimeout(() => el(pre.symbol ? 'shares' : 'symbol').focus({preventScroll: true}), 250);
@@ -634,7 +636,7 @@ function newEntry(query){
  form.elements.symbol.addEventListener('blur',()=>{clearTimeout(symbolTimer);runSymbolLookup();});
  if(form.elements.symbol.value){const s0=normalizeSymbol(form.elements.symbol.value);if(isCompleteSymbol(s0)){if(original){if(hint())hint().textContent=holdingHint(s0)||''; /* 更正：只補空白欄 */ runSymbolLookup();}else runSymbolLookup();}}
  form.addEventListener('input',async event=>{document.querySelector('#entry-preview').innerHTML='';if(['commission','tax','net_amount','other_fees'].includes(event.target.name)){feeManual=true;lastPreview=null;}const seq=++revision;if(feeManual)return;const v=collect();if(!['買','賣'].includes(v.action)||!(v.price>0&&v.quantity>0))return;try{const result=await api('/api/preview-fees',v);if(seq!==revision)return;lastPreview=result;for(const k of ['commission','tax','net_amount'])form.elements[k].value=result[k];document.querySelector('#fees-note').textContent=(result.model==='statement_full_with_rebate'?`手續費全額 ${money(result.charged)} 元，次月折讓退回 ${money(result.fee_rebate)} 元，實付 ${money(result.commission)} 元（約 6 折）`:`手續費 ${money(result.commission)} 元`)+(v.action==='賣'?`；證交稅 ${money(result.tax)} 元`:'')+'。推算費稅；手動修改後將標示為非推算。';}catch(err){document.querySelector('#fees-note').textContent=err.message;}});
- form.onsubmit=event=>{event.preventDefault();const payload=collect();document.querySelector('#entry-preview').innerHTML=json(payload)+'<button type="button" id="write-entry" class="primary">確認追加紀錄</button>';document.querySelector('#write-entry').onclick=async event=>{event.target.disabled=true;try{await api(original?`/api/entries/${enc(original.id)}/amend`:'/api/entries',payload);location.hash='#/history';await load();}catch(err){document.querySelector('#form-message').textContent=err.message;event.target.disabled=false;}};};
+ form.onsubmit=event=>{event.preventDefault();const payload=collect();document.querySelector('#entry-preview').innerHTML=json(payload)+'<button type="button" id="write-entry" class="primary">確認追加紀錄</button>';document.querySelector('#write-entry').onclick=async event=>{event.target.disabled=true;markBusy(event.target,true,'儲存中…');try{await api(original?`/api/entries/${enc(original.id)}/amend`:'/api/entries',payload);location.hash='#/history';await load();}catch(err){document.querySelector('#form-message').textContent=err.message;markBusy(event.target,false);}};};
 }
 async function history(query){
  let pending=null;if(query.has('pending'))pending=new Set((await api('/api/analysis?account='+enc(state.account))).patterns.pendingReviews);
@@ -674,7 +676,7 @@ app.addEventListener('click',async event=>{
  const container=document.createElement('div');container.className='card';
  if(b.dataset.void)container.innerHTML='<h3>作廢紀錄</h3><p>將追加墓碑，保留原動作、日期時間及歷史。</p><form><label>作廢原因<textarea name="reason" required></textarea></label><button class="primary">確認作廢</button><button type="button" data-cancel>取消</button><p role="status"></p></form>';
  else container.innerHTML=`<h3>寫檢討</h3><p>另存為「檢討」紀錄，連結原決策。</p><form>${select('verdict','判斷',state.status.vocab.verdicts)}${select('score','評分',['','1','2','3','4','5'])}<label>學到什麼<textarea name="lesson"></textarea></label><label>補充<textarea name="note"></textarea></label><button class="primary">儲存檢討</button><button type="button" data-cancel>取消</button><p role="status"></p></form>`;
- b.closest('.card').append(container);container.querySelector('[data-cancel]').onclick=()=>container.remove();container.querySelector('form').onsubmit=async event=>{event.preventDefault();const f=Object.fromEntries(new FormData(event.target));if('score'in f)f.score=f.score?Number(f.score):null;const submit=event.target.querySelector('button');submit.disabled=true;try{await api(`/api/entries/${enc(id)}/${b.dataset.void?'void':'review'}`,b.dataset.void?f:{action:'檢討',review_of:id,outcome:f});await load();}catch(err){event.target.querySelector('[role=status]').textContent=err.message;submit.disabled=false;}};
+ b.closest('.card').append(container);container.querySelector('[data-cancel]').onclick=()=>container.remove();container.querySelector('form').onsubmit=async event=>{event.preventDefault();const f=Object.fromEntries(new FormData(event.target));if('score'in f)f.score=f.score?Number(f.score):null;const submit=event.target.querySelector('button');submit.disabled=true;markBusy(submit,true,b.dataset.void?'刪除中…':'儲存中…');try{await api(`/api/entries/${enc(id)}/${b.dataset.void?'void':'review'}`,b.dataset.void?f:{action:'檢討',review_of:id,outcome:f});await load();}catch(err){event.target.querySelector('[role=status]').textContent=err.message;markBusy(submit,false);}};
 });
 // 遠端模式：加上登出按鈕（一般表單 POST，伺服器清除會話）。唯讀：隱藏所有寫入與 AI；記帳：保留記一筆／更正／作廢／檢討，隱藏 AI、匯入、回補與存檔。
 function applyMode(){const s=state.status||{};if(!s.remote&&!s.readonly)return;if(document.body.classList.contains('remote'))return;document.body.classList.add('remote');if(s.readonly)document.body.classList.add('readonly');document.querySelector('header').insertAdjacentHTML('beforeend',`<span class="badge">${s.readonly?'唯讀':'遠端記帳'}</span><form method="post" action="/logout" class="logout"><button type="submit">登出</button></form>`);}

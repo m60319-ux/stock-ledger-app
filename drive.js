@@ -29,7 +29,7 @@ function createDriveClient({getToken,fetchImpl=g.fetch?.bind(g),onAuthError}){
   revisionText:(id,rid)=>req(`${API}/files/${id}/revisions/${rid}?alt=media`,{},'text'),
   createFolder:(name,role,parent)=>req(`${API}/files?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',appProperties:{[TAG]:'1',[ROLE]:role},...(parent?{parents:[parent]}:{})})}),
   create:(name,role,parent,text,mime='text/plain')=>{const b='ledger'+Math.random().toString(16).slice(2);const body=`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({name,mimeType:mime,appProperties:{[TAG]:'1',[ROLE]:role},parents:[parent]})}\r\n--${b}\r\nContent-Type: ${mime}; charset=UTF-8\r\n\r\n${text}\r\n--${b}--`;return req(`${UP}/files?uploadType=multipart&fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body});},
-  update:(id,text,mime='text/plain')=>req(`${UP}/files/${id}?uploadType=media&fields=${q(META)}`,{method:'PATCH',headers:{'Content-Type':mime+'; charset=UTF-8'},body:text}),
+  update:(id,text,mime='text/plain')=>req(`${UP}/files/${id}?uploadType=media&fields=${q(META+',md5Checksum')}`,{method:'PATCH',headers:{'Content-Type':mime+'; charset=UTF-8'},body:text}),
   about:()=>req(`${API}/about?fields=${q('user(emailAddress,displayName)')}`).then(x=>x.user||null),
   copy:(id,name,parent)=>req(`${API}/files/${id}/copy?fields=${q(META)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,parents:[parent],appProperties:{[TAG]:'1',[ROLE]:'backup'}})})
  };
@@ -114,31 +114,112 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
  let appVersion=null;
  // 同一個分頁裡「建立檔案」只做一次（避免同時兩個動作各建一份）
  const creating={};const createOnce=(k,fn)=>creating[k]??=fn().finally(()=>{delete creating[k];});
- async function load(){const out={};const jobs=ROLES.filter(r=>ids[r]).map(async r=>{out[r]=await drive.download(ids[r]);});await Promise.all(jobs);
+ async function load(){const out={};const jobs=ROLES.filter(r=>r!=='journal'&&ids[r]).map(async r=>{out[r]=await drive.download(ids[r]);});
+  // 帳本：下載前後各看一次版本，版本相同才把內容記成「這個版本的快取」（下載途中有人寫入就不快取）
+  const jid=ids.journal;let jm=null;
+  if(jid)jobs.push((async()=>{for(let k=0;k<3;k++){const a=await drive.meta(jid);out.journal=await drive.download(jid);const b=await drive.meta(jid);jm=b;if(String(a.headRevisionId)===String(b.headRevisionId))return;}})());
+  await Promise.all(jobs);
+  if(jid&&jm)remember(out.journal??'',jm);
   if(ids.app)appVersion=(await drive.meta(ids.app)).version;
-  return {journalText:out.journal??'',settings:out.settings?parseJSON(out.settings,'settings.json'):defaults.settings,schema:out.schema?parseJSON(out.schema,'schema.json'):defaults.schema,template:out.template?parseJSON(out.template,'template.json'):defaults.template,vocab:out.vocab?parseJSON(out.vocab,'vocab.json'):defaults.vocab,appSettings:out.app?parseJSON(out.app,'app-settings.json'):{excluded:[]}};}
- async function dailyBackup(){const day=taipeiDate(now()).replaceAll('-',''),key='ledger.backup.'+ids.journal;if(storage?.getItem(key)===day)return null;
-  const name=`${backupPrefix}journal-${day}.jsonl`;let found=[];try{found=await drive.list(`name='${name}' and '${ids.backups}' in parents and trashed=false`);}catch{}
-  let copy=null;if(!found.length)copy=await drive.copy(ids.journal,name,ids.backups);storage?.setItem(key,day);return copy;}
- async function append(build){
+  const loaded={journalText:out.journal??'',settings:out.settings?parseJSON(out.settings,'settings.json'):defaults.settings,schema:out.schema?parseJSON(out.schema,'schema.json'):defaults.schema,template:out.template?parseJSON(out.template,'template.json'):defaults.template,vocab:out.vocab?parseJSON(out.vocab,'vocab.json'):defaults.vocab,appSettings:out.app?parseJSON(out.app,'app-settings.json'):{excluded:[]}};
+  cfg=loaded;await resumePending();
+  return jcache&&jcache.text!==loaded.journalText?{...loaded,journalText:jcache.text}:loaded;}
+ // ---- IVY-10：寫入加速（資料安全不變）----
+ // 記憶體快取：最近一次讀到／寫入的帳本內容與它的 headRevisionId。寫入前只查一次版本：版本沒變就直接用快取內容，不必重抓整份帳本。
+ let jcache=null,cfg=null;
+ const remember=(text,m)=>{if(m&&m.headRevisionId)jcache={text,head:String(m.headRevisionId)};else jcache=null;};
+ const bytesOf=t=>toBytes(t).length;
+ const listeners=new Set();const emit=ev=>{for(const f of listeners){try{f(ev);}catch(e){console.warn('寫入事件處理失敗',e);}}};
+ const onWriteEvent=f=>{listeners.add(f);return()=>listeners.delete(f);};
+ // 同一個分頁的寫入（含背景驗證）排隊：下一筆寫入會等上一筆的背景驗證結束，連續快速刪除也不會互相搶
+ let chain=Promise.resolve();const bg=new Set();const track=p=>{bg.add(p);p.then(()=>bg.delete(p),()=>bg.delete(p));return p;};
+ async function idle(){for(let k=0;k<50;k++){const c=chain;await c.catch(()=>{});await Promise.allSettled([...bg]);if(chain===c&&!bg.size)return;}}
+ const pkey=()=>'ledger.pendingVerify.'+ids.journal;
+ const readPending=()=>{try{return JSON.parse(storage?.getItem(pkey())||'[]');}catch{return [];}};
+ const writePending=list=>{try{if(list.length)storage?.setItem(pkey(),JSON.stringify(list));else storage?.removeItem(pkey());}catch{}};
+ // 每日備份：背景執行，不擋儲存。用「寫入前的內容」另存新檔（不用 copy），所以就算背景比寫入晚完成，備份仍是寫入前的狀態。
+ let backupJob=null;
+ function dailyBackup(preText){if(!ids.backups||backupJob)return;
+  const day=taipeiDate(now()).replaceAll('-',''),key='ledger.backup.'+ids.journal;if(storage?.getItem(key)===day)return;
+  backupJob=(async()=>{const name=`${backupPrefix}journal-${day}.jsonl`;let found=[];try{found=await drive.list(`name='${name}' and '${ids.backups}' in parents and trashed=false`);}catch{}
+   if(!found.length)await drive.create(name,'backup',ids.backups,preText);
+   storage?.setItem(key,day);})().catch(e=>{console.warn('每日備份失敗，下次寫入時再試',e);}).finally(()=>{backupJob=null;});
+  track(backupJob);}
+ // 讀寫入前的最新內容：版本與快取相同→用快取；不同→重新下載（保留完整的衝突檢查）；沒有快取→查版本與下載同時進行
+ async function readBase(){const jid=ids.journal;
+  if(jcache){const m=await drive.meta(jid);if(m.headRevisionId&&String(m.headRevisionId)===jcache.head)return {m,base:jcache.text,cached:true};
+   return {m,base:await drive.download(jid),cached:false};}
+  const [m,base]=await Promise.all([drive.meta(jid),drive.download(jid)]);return {m,base,cached:false};}
+ async function appendNow(build){
   for(let attempt=1;attempt<=maxAttempts;attempt++){
-   const m1=await drive.meta(ids.journal),base=await drive.download(ids.journal);
-   const {lines,result}=await build(base);if(!lines)return result;
-   if(ids.backups)await dailyBackup();
+   const {m:m1,base,cached}=await readBase();
+   let built;try{built=await build(base);}catch(e){if(cached)jcache=null;throw e;}
+   const {lines,result}=built;if(!lines)return {result,verify:null};
+   dailyBackup(base);
    const next=base+(base&&!base.endsWith('\n')?'\n':'')+lines;
    if(!next.startsWith(base))throw fail('內部錯誤：新內容不是舊內容的延伸',500);
-   const m2=await drive.meta(ids.journal);if(String(m2.version)!==String(m1.version))continue; // 讀取後有人寫入 → 重來
-   const up=await drive.update(ids.journal,next);
-   const revs=await drive.revisions(ids.journal),i=revs.findIndex(r=>r.id===up.headRevisionId),prev=i>0?revs[i-1]:null;
-   if(prev&&m1.headRevisionId&&prev.id!==m1.headRevisionId){ // 檢查與上傳之間有別台裝置寫入
-    const theirs=await drive.revisionText(ids.journal,prev.id);
-    if(!theirs.startsWith(base))throw fail('Drive 上的帳本被非追加方式修改，已停止寫入；請到「拾股備份」比對',409,'CONFLICT');
-    await drive.update(ids.journal,theirs);continue; // 還原對方的內容，再重做這次追加
-   }
-   const check=await drive.download(ids.journal);
-   if(check!==next){if(check.startsWith(next))return result;throw fail('寫入後下載比對不一致，請重新整理後確認',409,'VERIFY');}
-   return result;}
+   let up;try{up=await drive.update(ids.journal,next);}catch(e){jcache=null;throw e;}
+   // 上傳回應帶回新版本與大小：大小相同就直接確認寫入成功並更新快取，畫面不必再重抓帳本
+   const sizeOk=up&&up.size!=null&&Number(up.size)===bytesOf(next);
+   if(sizeOk&&up.headRevisionId)remember(next,up);else jcache=null;
+   const pend={baseHead:m1.headRevisionId||null,ourRev:up?.headRevisionId||null,baseLen:base.length,nextLen:next.length,at:Date.now()};
+   if(pend.ourRev)writePending([...readPending(),pend]);
+   const job=track(verifyLater(pend,next,sizeOk));
+   return {result,verify:job};}
   throw fail('帳本一直被其他裝置更新，請稍後再試',409,'BUSY');}
+ // 背景驗證：檢查 Drive 修訂紀錄。若「讀取後、上傳前」有別台裝置寫入，我們的上傳會蓋掉對方：
+ // 對方是追加 → 把對方的內容接回，再接上我們這次追加的行（以及之後追加的內容）；對方是非追加修改 → 不自動改，提醒使用者比對備份。
+ async function verifyLater(pend,next,sizeOk){let outcome;
+  try{outcome=await verifyWrite(pend,next,sizeOk);}catch(e){outcome={status:'unknown',error:e};}
+  if(outcome.status!=='unknown')writePending(readPending().filter(p=>p.ourRev!==pend.ourRev));
+  if(outcome.status==='recovered')emit({type:'recovered',message:'偵測到其他裝置同時寫入，已自動合併，兩邊的紀錄都保留。'});
+  else if(outcome.status==='conflict')emit({type:'conflict',message:'警告：寫入時帳本被其他裝置以非追加方式修改，請到「拾股備份」比對後確認資料。'});
+  else if(outcome.status==='verify')emit({type:'verify',message:'警告：寫入後檢查發現帳本內容和預期不一致，請重新整理後確認。'});
+  else if(outcome.status==='unknown')emit({type:'pending',message:'寫入後的背景檢查暫時無法完成，下次開啟或重新整理時會再檢查一次。'});
+  return outcome;}
+ async function verifyWrite(pend,next,sizeOk){const jid=ids.journal;
+  const revs=await drive.revisions(jid),i=pend.ourRev?revs.findIndex(r=>r.id===pend.ourRev):-1;
+  const prev=i>0?revs[i-1]:null;
+  if(i>=0&&prev&&pend.baseHead&&prev.id!==pend.baseHead){
+   const theirs=await drive.revisionText(jid,prev.id);
+   const base=next.slice(0,pend.baseLen);
+   if(!theirs.startsWith(base)){jcache=null;return {status:'conflict'};}
+   // 對方內容＋我們追加的行；若之後還有別的追加（目前內容以 next 開頭），一併保留
+   for(let k=0;k<maxAttempts;k++){
+    const cur=await drive.download(jid),cm=await drive.meta(jid);
+    const tail=cur===next?'':cur.startsWith(next)?cur.slice(next.length):null;
+    if(tail==null){ // 目前內容不是我們寫的延伸：可能已被合併或其他修改
+     const added=next.slice(base.length);
+     if(cur.startsWith(theirs)&&(cur.includes(added.trim())||!added.trim())){remember(cur,cm);return {status:'ok'};}
+     jcache=null;return {status:'verify'};}
+    // 我們追加的行如果已經在對方內容裡（例如兩台裝置同時合併同一份收件匣），就不再接一次，避免重複
+    const add=next.slice(base.length),addLines=add.split('\n').filter(l=>l.trim()),theirsLines=new Set(theirs.split('\n'));
+    const dup=addLines.length>0&&addLines.every(l=>theirsLines.has(l));
+    const merged=dup?theirs+(tail&&!theirs.endsWith('\n')?'\n':'')+tail.replace(/^\n/,''):theirs+(theirs&&!theirs.endsWith('\n')&&add&&add[0]!=='\n'?'\n':'')+add+tail;
+    const up=await drive.update(jid,merged);
+    const after=await drive.revisions(jid),j=after.findIndex(r=>r.id===up.headRevisionId);
+    if(j>0&&after[j-1].id!==cm.headRevisionId){continue;} // 合併途中又有人寫入 → 重讀再合併
+    remember(merged,up);return {status:'recovered'};}
+   jcache=null;return {status:'verify'};}
+  if(!sizeOk||i<0){const check=await drive.download(jid);
+   if(check===next)return {status:'ok'};
+   if(check.startsWith(next))return {status:'ok'};
+   jcache=null;return {status:'verify'};}
+  return {status:'ok'};}
+ // 上次關閉頁面前還沒做完的背景驗證：下次讀取帳本時補做
+ async function resumePending(){const list=readPending();if(!list.length)return;
+  for(const pend of list){try{const ourText=await drive.revisionText(ids.journal,pend.ourRev);
+    const o=await verifyWrite(pend,ourText,true);
+    if(o.status!=='unknown')writePending(readPending().filter(p=>p.ourRev!==pend.ourRev));
+    if(o.status==='recovered'){emit({type:'recovered',message:'上次寫入時有其他裝置同時寫入，已自動合併。'});}
+    else if(o.status==='conflict'||o.status==='verify')emit({type:o.status,message:'警告：上次寫入後的檢查發現帳本可能被其他裝置修改，請到「拾股備份」比對。'});
+   }catch(e){console.warn('補做寫入檢查失敗',e);}}}
+ function append(build){const run=chain.then(()=>appendNow(build),()=>appendNow(build));
+  // 下一筆寫入要等這一筆的背景驗證結束（驗證失敗也不擋）
+  chain=run.then(x=>x&&x.verify?x.verify.then(()=>{},()=>{}):undefined,()=>{});
+  return run.then(x=>x.result);}
+ // 給後端：寫入後直接用記憶體內容重建畫面（不必重抓）。設定檔還沒讀過或背景檢查發現問題時回 null → 後端改為重新讀取。
+ function cached(){return cfg&&jcache?{...cfg,journalText:jcache.text}:null;}
  // 覆寫設定檔前先把舊的複製一份到「拾股備份」（檔名加台北時間），從不刪除
  const stamp=()=>new Date(+now()+28800000).toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-');
  async function backupCopy(id,base){if(!ids.backups||!id)return null;return drive.copy(id,`${backupPrefix}${base}-${stamp()}.json`,ids.backups);}
@@ -165,7 +246,7 @@ function createDriveStore({drive,ids,defaults,storage=g.localStorage,now=()=>new
   await drive.update(ids.sync,text,'application/json');return {created:false};}
  async function loadSyncStatus(){if(!ids.sync)return null;try{return JSON.parse(await drive.download(ids.sync));}catch{return null;}}
  async function loadInbox(){if(!ids[INBOX])return null;return {name:roles.inboxName,id:ids[INBOX],text:await drive.download(ids[INBOX])};}
- return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,saveAppSettings,saveSettings,info,loadLinked,loadInbox,ensureInbox,saveSyncStatus,loadSyncStatus,ids};
+ return {kind:'drive',label:'Google Drive',fileName:NAMES.journal,load,append,cached,idle,onWriteEvent,saveAppSettings,saveSettings,info,loadLinked,loadInbox,ensureInbox,saveSyncStatus,loadSyncStatus,ids};
 }
 // 從 Google Drive 選來的檔案：依內容（必要時參考檔名）判斷是帳本還是設定檔。只讀、不改。
 function classifyImportFile(name,text){const n=String(name||'').toLowerCase(),t=String(text||'').replace(/^\uFEFF/,'');
