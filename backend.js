@@ -63,6 +63,15 @@ function dueSlot(mode,now,closed,done){const t=taipeiParts(now);if(!isTradingDay
  // 每個時間點的有效期間：原本 20 分鐘；每 5 分鐘模式縮為 5 分鐘，避免舊的時間點在下一個之後仍被補跑。
  const win=mode==='5'?5:20;
  for(const m of refreshSlots(mode).slice().reverse()){if(t.min>=m&&t.min<m+win){const k=t.date+' '+m;return done&&done.has(k)?null:{key:k,min:m};}}return null;}
+// IVY-11：某個自動更新時間點預期看到的快照。伺服器在 :00／:30 開跑，快照時間約是開跑後 1–3 分鐘；
+// 所以時間點 m 預期「最近一個 :00／:30 排程」之後的快照：快照日期是今天，且快照時間 ≥ 該排程時間 − 2 分鐘（5 分鐘模式也以 30 分鐘排程為準，因為伺服器仍每 30 分鐘寫一次）。
+// 13:40 讀收盤快照：要 final 或時間 ≥ 13:25。
+function snapshotMeetsSlot(mode,slotMin,snap,today){if(!snap||snap.date!==today)return false;
+ if(slotMin>=CLOSE+10)return !!snap.final||String(snap.time||'')>='13:25';
+ const sched=Math.floor((slotMin-5)/30)*30;const mm=/^(\d\d):(\d\d)/.exec(String(snap.time||''));if(!mm)return false;
+ return (+mm[1]*60+(+mm[2]))>=sched-2;}
+// 補讀：讀到的快照比預期舊時，每 2 分鐘再讀一次，直到讀到新的、或到下一個時間點、或超過 20 分鐘；只在交易時段內（到 13:50）。
+const STALE_RETRY_MS=2*60e3,STALE_RETRY_MAX_MS=20*60e3;
 function closedDates(cal){if(!cal)return [];return Object.values(cal.closed||{}).flat().filter(x=>/^\d{4}-\d\d-\d\d$/.test(x));}
 // ---------- 收件匣合併（Owen 等外部寫入者）----------
 // 外部寫入者只追加到自己的收件匣檔（例：inbox-owen.jsonl），網站載入時依 id 冪等合併進帳本：
@@ -212,5 +221,5 @@ function createMemoryStore({journalText='',settings,schema,template,vocab,appSet
   async loadLinked(id){const f=linked.get(id);if(!f)throw fail('Google Drive 錯誤 404：找不到檔案或沒有權限',404);return {id,name:f.name,text:f.text};},
   get text(){return st.journalText;}};
 }
-g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,detectInboxLedger,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,closedDates,REFRESH_MODES});
+g.LedgerStatic=Object.assign(g.LedgerStatic||{},{planInboxMerge,detectInboxLedger,createBackend,createMemoryStore,createPriceSource,FILES,taipeiParts,isTradingDay,refreshSlots,dueSlot,taipeiParts,closedDates,REFRESH_MODES,snapshotMeetsSlot,STALE_RETRY_MS,STALE_RETRY_MAX_MS});
 })(typeof globalThis!=='undefined'?globalThis:window);

@@ -12,6 +12,8 @@
 import fs from 'node:fs';import path from 'node:path';
 import { fetchAllCnyes } from './cnyes.mjs';
 export const OPEN=9*60,CLOSE=13*60+30,LATE=14*60;
+// 補抓：最多 2 次、每次間隔 45 秒；缺不到 20 檔就不補（多半是今天本來就沒成交的冷門股）
+export const RETRY_MISSING=2,RETRY_DELAY=45000,RETRY_MIN_MISSING=20;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 export function taipei(d=new Date()){const t=new Date(d.getTime()+8*3600e3);const p=n=>String(n).padStart(2,'0');return {date:`${t.getUTCFullYear()}-${p(t.getUTCMonth()+1)}-${p(t.getUTCDate())}`,dow:t.getUTCDay(),min:t.getUTCHours()*60+t.getUTCMinutes(),hms:`${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())}`};}
 export function num(s){if(s==null)return null;s=String(s).replace(/,/g,'').trim();if(!s||/^-+$/.test(s))return null;const n=Number(s);return Number.isFinite(n)&&n>0?n:null;}
@@ -22,8 +24,13 @@ export function parseHolidays(j){if(!j||j.stat!=='ok'&&j.stat!=='OK'||!Array.isA
 export function isFinal(after,total,prevAfter=null){if(!total)return false;if(after/total>=0.9)return true;return prevAfter!=null&&after===prevAfter&&after/total>=0.5;}
 export function isTradingDay(date,dow,closed=[]){return dow>=1&&dow<=5&&!closed.includes(date);}
 // mis getStockInfo：z＝最近成交價（'-' 表示這一刻沒有成交）、pz＝前一筆成交價、y＝昨收、t＝時間、d＝日期 YYYYMMDD
+// IVY-11：mis 的 z 與 pz 常常同時是 '-'（2026-12-29 盤中實測：2454、00881、00762 都是），但同一筆資料的 trade.z／trade.t 是當天最近一筆成交價與時間。
+// z、pz 都沒有時改用 trade.z（必須 trade.t 是合法時間、累積成交量 v>0，代表今天確實成交過）；絕不用昨收 y。沒有 trade 表示今天還沒成交 → 不填。
 export function parseMis(j){if(!j||j.rtcode!=='0000'||!Array.isArray(j.msgArray))return null;
- return j.msgArray.map(r=>({s:String(r.c||''),ex:r.ex==='otc'?'O':'T',d:r.d?`${r.d.slice(0,4)}-${r.d.slice(4,6)}-${r.d.slice(6,8)}`:null,t:r.t||null,price:num(r.z)??num(r.pz),y:num(r.y),n:typeof r.n==='string'?r.n.trim():''})).filter(r=>r.s);}
+ return j.msgArray.map(r=>{let price=num(r.z)??num(r.pz),t=r.t||null;
+  if(price==null&&r.trade&&typeof r.trade==='object'){const tz=num(r.trade.z),vol=Number(String(r.v??'').replace(/,/g,''));
+   if(tz!=null&&/^\d\d:\d\d(:\d\d)?$/.test(String(r.trade.t||''))&&vol>0){price=tz;t=String(r.trade.t).length===5?r.trade.t+':00':String(r.trade.t);}}
+  return {s:String(r.c||''),ex:r.ex==='otc'?'O':'T',d:r.d?`${r.d.slice(0,4)}-${r.d.slice(4,6)}-${r.d.slice(6,8)}`:null,t,price,y:num(r.y),n:typeof r.n==='string'?r.n.trim():''};}).filter(r=>r.s);}
 const SNAPSHOT_SOURCES = {
  'cnyes': '鉅亨網報價（盤中延遲報價）',
  'cnyes+twse-mis': '鉅亨網報價（部分代號用證交所基本市況報導備援）',
@@ -43,11 +50,13 @@ export async function fetchAll(list,{get=getJSON,pause=sleep,batch=120,gap=2500}
   if(r)rows.push(...r);else failed++;if(i+batch<list.length)await pause(gap);}
  return {rows,failed};}
 const eligibleSymbol = (s, omit) => /^(\d{4}|00\d{2,4}[A-Z]?)$/.test(s) && !omit.has(s);
-export async function fetchQuotes(list, { getCnyes, getMis, pause, omit = new Set() } = {}) {
+// 有「今天的成交價」才算有資料；鉅亨網有價格但日期不是今天（或沒有時間）也算缺，交給備援
+const hasToday=(row,date)=>!!row&&row.price!=null&&(!date||row.d===date);
+export async function fetchQuotes(list, { getCnyes, getMis, pause, omit = new Set(), date = null } = {}) {
  const eligible = list.filter(([s]) => eligibleSymbol(s, omit));
  const primary = await fetchAllCnyes(eligible, { get: getCnyes, pause });
  const rows = new Map(primary.rows.map(row => [row.s, row]));
- const missing = eligible.filter(([s]) => rows.get(s)?.price == null);
+ const missing = eligible.filter(([s]) => !hasToday(rows.get(s), date));
  if (!missing.length) return { rows: [...rows.values()], failed: primary.failed, via: 'cnyes', misCount: 0 };
 
  const fallback = await fetchAll(missing, { get: getMis, pause });
@@ -56,8 +65,8 @@ export async function fetchQuotes(list, { getCnyes, getMis, pause, omit = new Se
  for (const row of fallback.rows) {
   if (!requested.has(row.s)) continue;
   const primaryRow = rows.get(row.s);
-  if (row.price != null) filled.add(row.s);
-  if (row.price != null || !primaryRow) rows.set(row.s, { ...row, n: primaryRow?.n || row.n });
+  if (hasToday(row, date)) filled.add(row.s);
+  if (hasToday(row, date) || !primaryRow) rows.set(row.s, { ...row, n: primaryRow?.n || row.n });
  }
  const hasPrimaryPrice = primary.rows.some(row => row.price != null);
  const via = hasPrimaryPrice ? (filled.size ? 'cnyes+twse-mis' : 'cnyes') : 'twse-mis';
@@ -83,7 +92,17 @@ async function main(){const args=process.argv.slice(2),arg=(k,d)=>{const i=args.
  const list=Object.entries(latest.c||{}).filter(([s])=>eligibleSymbol(s,omit)).map(([s,v])=>[s,v[2]==='O'?'O':'T']);
  const closing=now.min>=CLOSE-5;let rows,failed,via,final=false,prevAfter=null;
  if(closing){const wait=Date.parse(`${now.date}T13:31:00+08:00`)-Date.now();if(wait>0){console.log(`收盤那一次：等 ${Math.round(wait/1000)} 秒到 13:31（收盤集合競價）`);await sleep(wait);}}
- for(;;){({rows,failed,via}=await fetchQuotes(list,{omit}));now=taipei();
+ for(;;){({rows,failed,via}=await fetchQuotes(list,{omit,date:now.date}));
+  // IVY-11：同一輪內對「還沒有今天成交價」的代號補抓最多 2 次（間隔 45 秒），只重抓缺的代號，請求量有限。收盤那一次本來就會重抓，不再加。
+  if(!closing&&rows.length){for(let k=0;k<RETRY_MISSING&&taipei().min<CLOSE+10;k++){
+   const have=new Set(rows.filter(r=>hasToday(r,now.date)).map(r=>r.s));const miss=list.filter(([s])=>!have.has(s));
+   if(miss.length<RETRY_MIN_MISSING)break;
+   console.log(`補抓第 ${k+1} 次：${miss.length} 檔還沒有今天的成交價，${RETRY_DELAY/1000} 秒後重抓`);await sleep(RETRY_DELAY);
+   const again=await fetchQuotes(miss,{omit,date:now.date});const byS=new Map(rows.map(r=>[r.s,r]));let added=0;
+   for(const r of again.rows){if(hasToday(r,now.date)){if(!hasToday(byS.get(r.s),now.date))added++;byS.set(r.s,r);}else if(!byS.has(r.s))byS.set(r.s,r);}
+   rows=[...byS.values()];failed+=again.failed;if(again.via&&again.via!==via&&via==='cnyes')via=again.via;
+   console.log(`補抓第 ${k+1} 次：補到 ${added} 檔`);}}
+  now=taipei();
   if(!closing)break;const today=rows.filter(r=>r.d===now.date&&r.price!=null),after=today.filter(r=>(r.t||'')>='13:30:00').length;
   final=isFinal(after,today.length,prevAfter);prevAfter=after;console.log(`收盤檢查：${after}/${today.length} 檔已有 13:30 收盤成交`);
   if(final||now.min>=CLOSE+10)break;await sleep(90000);}

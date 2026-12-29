@@ -449,8 +449,25 @@ async function directRefresh(){job={t0:Date.now(),stage:'送出抓價請求…'}
   end(`已抓到最新價：${lbl}（共 ${mmss(Date.now()-job.t0)}）`);
  }catch(e){return fallback('直接抓價失敗（'+e.message+'）');}}
 async function closedList(){const p=g.LedgerSession?.backend?.prices;if(!p)return [];const cal=await p.calendar().catch(()=>null);return S().closedDates(cal);}
-function startPriceTimer(){if(g.__priceTimer)return;g.__priceTimer=setInterval(async()=>{try{const sess=g.LedgerSession;if(!sess||document.hidden)return;const snap=await sess.backend.snapshot(),mode=refreshMode(snap);if(mode==='off')return;
- const due=S().dueSlot(mode,new Date(),await closedList(),done);if(!due)return;done.add(due.key);await refreshPrices();}catch{}},30e3);}
+// IVY-11：讀到的快照比這個時間點預期的舊（伺服器還沒寫好，或 raw.githubusercontent 約 5 分鐘 CDN 快取）→ 每 2 分鐘補讀，直到讀到新的、到下一個時間點或 20 分鐘；只在交易時段。
+let staleWatch=null;
+async function noteFreshness(mode,slotMin){try{const sess=g.LedgerSession;if(!sess)return;const st=await sess.backend.prices.status();const today=S().taipeiParts(new Date()).date;
+ if(S().snapshotMeetsSlot(mode,slotMin,st.intraday,today)){staleWatch=null;return;}
+ const slots=S().refreshSlots(mode).filter(m=>m>slotMin),next=slots.length?slots[0]:13*60+50;
+ const now=Date.now();staleWatch={mode,slotMin,until:Math.min(now+S().STALE_RETRY_MAX_MS,now+(next-slotMin)*60e3),nextAt:now+S().STALE_RETRY_MS};}catch{}}
+async function staleTick(force=false){if(!staleWatch)return;const now=Date.now();if(now>staleWatch.until){staleWatch=null;return;}if(!force&&now<staleWatch.nextAt)return;
+ const w=staleWatch;staleWatch={...w,nextAt:now+S().STALE_RETRY_MS};await refreshPrices();await noteFreshness(w.mode,w.slotMin);}
+async function priceTick(force=false){const sess=g.LedgerSession;if(!sess||document.hidden)return;const snap=await sess.backend.snapshot(),mode=refreshMode(snap);if(mode==='off'){staleWatch=null;return;}
+ const due=S().dueSlot(mode,new Date(),await closedList(),done);
+ if(due){done.add(due.key);staleWatch=null;await refreshPrices();await noteFreshness(mode,due.min);return;}
+ await staleTick(force);}
+function startPriceTimer(){if(g.__priceTimer)return;g.__priceTimer=setInterval(()=>{priceTick().catch(()=>{});},30e3);
+ // 回到前景：若還在等新快照，或目前快照比最近一個時間點預期的舊，就重新讀一次
+ document.addEventListener('visibilitychange',async()=>{if(document.hidden)return;try{const sess=g.LedgerSession;if(!sess)return;const snap=await sess.backend.snapshot(),mode=refreshMode(snap);if(mode==='off')return;
+  if(staleWatch){await priceTick(true);return;}
+  const t=S().taipeiParts(new Date()),closed=await closedList();if(!S().isTradingDay(t.date,t.dow,closed)||t.min<9*60+5||t.min>13*60+50)return;
+  const past=S().refreshSlots(mode).filter(m=>m<=t.min);if(!past.length)return;const st=await sess.backend.prices.status();
+  if(!S().snapshotMeetsSlot(mode,past.at(-1),st.intraday,t.date)){await refreshPrices();await noteFreshness(mode,past.at(-1));}}catch{}});}
 g.LedgerPriceRefresh={refreshPrices,dataLabel,fmtTaipei};
 // 未處理的 Drive 登入過期：回到登入畫面
 g.addEventListener('unhandledrejection',e=>{if(e.reason?.code==='AUTH')signInScreen('登入已過期，請重新登入');});
